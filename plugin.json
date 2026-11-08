@@ -1,0 +1,31 @@
+{
+    "schema_version": 1,
+    "name": "Appeal_SDL2_Modern_OpenGL_Graphics",
+    "version": "1.0.0-beta.1",
+    "module": "Graphics",
+    "platforms": [
+        "windows-x64",
+        "linux-x64"
+    ],
+    "artifacts": {
+        "windows": "Appeal_SDL2_Modern_OpenGL_Graphics.dll",
+        "linux": "Appeal_SDL2_Modern_OpenGL_Graphics.so"
+    },
+    "runtime_dependencies": {
+        "windows": [
+            "SDL2.dll",
+            "SDL2_image.dll",
+            "SDL2_ttf.dll"
+        ],
+        "linux_debian": [
+            "libsdl2-2.0-0",
+            "libsdl2-image-2.0-0",
+            "libsdl2-ttf-2.0-0"
+        ]
+    },
+    "graphics_api": {
+        "name": "OpenGL",
+        "minimum_version": "3.3",
+        "profile": "core"
+    }
+}
