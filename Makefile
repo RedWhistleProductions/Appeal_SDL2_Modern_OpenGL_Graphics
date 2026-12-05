@@ -56,11 +56,11 @@ endif
 $(TARGET): $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(OBJ_DIR)/plugin/%.o: $(SRC_DIR)/%.cpp $(wildcard src/*.h ../src/*.h)
+$(OBJ_DIR)/plugin/%.o: $(SRC_DIR)/%.cpp $(wildcard src/*.h ../../../Modules/Appeal_Module_Graphics/src/*.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
-$(OBJ_DIR)/plugin/main.o: ../src/Animations.h ../src/Named_List.h ../src/Base_List.h
+$(OBJ_DIR)/plugin/main.o: ../../../Modules/Appeal_Module_Graphics/src/Animations.h ../../../Modules/Appeal_Module_Graphics/src/Named_List.h ../../../Modules/Appeal_Module_Graphics/src/Base_List.h
 
 $(OBJ_DIR)/imgui/%.o: $(IMGUI_DIR)/%.cpp $(wildcard src/*.h)
 	@mkdir -p $(dir $@)

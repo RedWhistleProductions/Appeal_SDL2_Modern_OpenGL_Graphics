@@ -6,7 +6,7 @@ Shader configuration follows Billy's `Archive/SDL2_GL_Test`: separate vertex/fra
 
 Use `Add_Dynamic_Module Graphics Appeal_SDL2_Modern_OpenGL_Graphics` before creating windows. Run `Appeal.exe Examples/Graphics/Modern_OpenGL` for a rotating lit cube, animated sprite, and GUI. Normal setup currently selects the renamed legacy plugin for compatibility.
 
-See [OpenGL backends and shader configuration](../Docs/OpenGL_Backends.md) for attributes, uniforms, lifecycle, builds, and validation. Built-in shaders keep default rendering self-contained; editable equivalents live in Resources/Graphics/Shaders/Modern_OpenGL.
+See [OpenGL backends and shader configuration](../Docs/OpenGL_Backends.md) for attributes, uniforms, lifecycle, builds, and validation. Built-in shaders keep default rendering self-contained; editable equivalents live in Resources/Examples/Getting_Started/Graphics/Shaders/Modern_OpenGL.
 
 Build with `make -f Makefile` in this directory. The copied `.deps` SDK contains SDL2, SDL2_image, SDL2_ttf, and Dear ImGui. On Linux install the SDL2 development packages and place the docking branch of Dear ImGui under `.deps/imgui`. No graphics calls require a compatibility profile. Build products and SDKs are ignored by Git; no commit or remote has been created for this new project.
 
