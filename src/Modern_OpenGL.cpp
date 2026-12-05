@@ -14,15 +14,21 @@ in vec3 LVertexPos3D;
 in vec2 texCoord;
 in vec3 a_Normal;
 in vec4 a_Color;
+in vec4 a_Joints;
+in vec4 a_Weights;
+uniform bool u_Skinned;
+uniform mat4 u_Bones[60];
 uniform mat4 u_MVP;
 uniform mat4 u_ModelView;
 out vec2 v_TexCoord;
 out vec3 v_Normal;
 out vec4 v_Color;
 void main() {
-    gl_Position=u_MVP*vec4(LVertexPos3D,1.0);
+    mat4 skin=mat4(1.0);
+    if(u_Skinned) skin=a_Weights.x*u_Bones[int(a_Joints.x)]+a_Weights.y*u_Bones[int(a_Joints.y)]+a_Weights.z*u_Bones[int(a_Joints.z)]+a_Weights.w*u_Bones[int(a_Joints.w)];
+    gl_Position=u_MVP*skin*vec4(LVertexPos3D,1.0);
     v_TexCoord=texCoord;
-    v_Normal=transpose(inverse(mat3(u_ModelView)))*a_Normal;
+    v_Normal=transpose(inverse(mat3(u_ModelView*skin)))*a_Normal;
     v_Color=a_Color;
 }
 )GLSL";
@@ -100,11 +106,11 @@ Modern_OpenGL::Modern_OpenGL() : Projection(Unit()), Model_View(Unit()) {
   GL.BindVertexArray(VAO);
   GL.BindBuffer(GL_ARRAY_BUFFER, VBO);
   GL.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
-  const int sizes[] = {3, 2, 3, 4};
+  const int sizes[] = {3, 2, 3, 4, 4, 4};
   const size_t offsets[] = {
       offsetof(Vertex_Data, Position), offsetof(Vertex_Data, TexCoord),
-      offsetof(Vertex_Data, Normal), offsetof(Vertex_Data, Color)};
-  for (unsigned i = 0; i < 4; ++i) {
+      offsetof(Vertex_Data, Normal), offsetof(Vertex_Data, Color), offsetof(Vertex_Data, Joints), offsetof(Vertex_Data, Weights)};
+  for (unsigned i = 0; i < 6; ++i) {
     GL.EnableVertexAttribArray(i);
     GL.VertexAttribPointer(i, sizes[i], GL_FLOAT, GL_FALSE, sizeof(Vertex_Data),
                            reinterpret_cast<void *>(offsets[i]));
@@ -151,8 +157,8 @@ Modern_OpenGL::Program Modern_OpenGL::Link(const std::string &vertex,
     id = GL.CreateProgram();
     GL.AttachShader(id, vs);
     GL.AttachShader(id, fs);
-    const char *names[] = {"LVertexPos3D", "texCoord", "a_Normal", "a_Color"};
-    for (unsigned i = 0; i < 4; ++i)
+    const char *names[] = {"LVertexPos3D", "texCoord", "a_Normal", "a_Color", "a_Joints", "a_Weights"};
+    for (unsigned i = 0; i < 6; ++i)
       GL.BindAttribLocation(id, i, names[i]);
     GL.LinkProgram(id);
     GLint success = 0;
@@ -216,8 +222,8 @@ Modern_OpenGL::Program &Modern_OpenGL::Get_Program(const std::string &file) {
       std::string name, type;
       int index = -1, size = 0;
       input >> name >> index >> size >> std::quoted(type);
-      const char *names[] = {"LVertexPos3D", "texCoord", "a_Normal", "a_Color"};
-      const int sizes[] = {3, 2, 3, 4};
+      const char *names[] = {"LVertexPos3D", "texCoord", "a_Normal", "a_Color", "a_Joints", "a_Weights"};
+      const int sizes[] = {3, 2, 3, 4, 4, 4};
       if (index < 0 || index > 3 || name != names[index] ||
           size != sizes[index] || type != "GLfloat")
         throw std::runtime_error(
@@ -398,6 +404,9 @@ void Modern_OpenGL::End() {
   GL.Uniform1i(Uniform(program, "u_Texture"), 0);
   GL.Uniform1i(Uniform(program, "u_Textured"), Textured);
   GL.Uniform1i(Uniform(program, "u_Lit"), Lit);
+  if(Skin_Palette.size()>60)throw std::runtime_error("Skin palette exceeds renderer limit");
+  GL.Uniform1i(Uniform(program,"u_Skinned"),!Skin_Palette.empty());
+  if(!Skin_Palette.empty())GL.UniformMatrix4fv(Uniform(program,"u_Bones[0]"),GLsizei(Skin_Palette.size()),GL_FALSE,Skin_Palette[0].Data.data());
   GL.BindVertexArray(VAO);
   GL.BindBuffer(GL_ARRAY_BUFFER, VBO);
   GL.BufferData(GL_ARRAY_BUFFER, Vertices.size() * sizeof(Vertex_Data),

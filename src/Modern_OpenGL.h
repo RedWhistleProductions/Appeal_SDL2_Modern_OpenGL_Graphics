@@ -2,6 +2,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_opengl.h>
 #include <array>
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -39,6 +40,9 @@ public:
   void Vertex(float X, float Y, float Z = 0);
   void Begin(Primitive Mode);
   void End();
+  void Skin(const std::vector<Mat4> &palette) { Skin_Palette=palette; }
+  void Weights(const std::array<float,4> &joints,const std::array<float,4> &weights) { std::copy(joints.begin(),joints.end(),Current.Joints);std::copy(weights.begin(),weights.end(),Current.Weights); }
+  void Transform(const Mat4 &matrix) { Apply(matrix); }
   void Lighting(bool Enabled) { Lit = Enabled; }
   void Texturing(bool Enabled) { Textured = Enabled; }
   void Shader_File(const std::string &File) { Selected_Shader = File; }
@@ -82,7 +86,7 @@ private:
     std::map<std::string, GLint> Uniforms;
   };
   struct Vertex_Data {
-    float Position[3], TexCoord[2], Normal[3], Color[4];
+    float Position[3], TexCoord[2], Normal[3], Color[4], Joints[4], Weights[4];
   };
   std::map<std::string, Program> Programs;
   GLuint VAO = 0, VBO = 0, EBO = 0;
@@ -91,10 +95,11 @@ private:
   std::vector<Mat4> Projection_Stack, Model_View_Stack;
   std::vector<Vertex_Data> Vertices;
   std::vector<unsigned> Indices;
-  Vertex_Data Current = {{0, 0, 0}, {0, 0}, {0, 0, 1}, {1, 1, 1, 1}};
+  Vertex_Data Current = {{0, 0, 0}, {0, 0}, {0, 0, 1}, {1, 1, 1, 1}, {0,0,0,0}, {0,0,0,0}};
   Primitive Mode = Primitive::Triangles;
   bool Lit = false, Textured = false, Building = false;
   std::string Selected_Shader;
+  std::vector<Mat4> Skin_Palette;
   static Mat4 Unit();
   static Mat4 Multiply(const Mat4 &A, const Mat4 &B);
   Mat4 &Selected();

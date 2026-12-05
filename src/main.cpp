@@ -22,7 +22,9 @@
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
 #include "Modern_OpenGL.h"
+#include "Actor.h"
 #include <memory>
+#include <set>
 
 #ifdef APPEAL_USE_ASSIMP
     #include <assimp/Importer.hpp>
@@ -39,6 +41,8 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <iomanip>
+#include <climits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -122,6 +126,14 @@ struct Mesh_Material
 
 struct Asset_State : public Bananas::Part
 {
+    std::string Actor_Status;
+    std::array<char, 1024> Actor_Profile_Path{};
+    std::shared_ptr<Bananas3D::Actor> Actor;
+    std::map<int,std::string> Actor_Textures;
+    std::vector<std::string> Actor_Owned_Textures;
+    std::map<int,std::array<float,4>> Actor_Colors;
+    struct Attachment { std::string Asset,Node; };
+    std::vector<Attachment> Attachments;
     int Draw_Order = 0;
     bool Pixel_Rect = false;
     int Pixel_Width = 0, Pixel_Height = 0;
@@ -2567,6 +2579,7 @@ void Run_Window_Function(const std::string &Name, bool Opening)
     if(Run_Function_Callback && !Function.empty() && Function!="None") Run_Function_Callback(Function);
 }
 
+void Draw_Actor_Editor(std::string name);
 void Draw_GUI(Window_State &Window)
 {
     if(!Ensure_ImGui(Window)) return;
@@ -2702,6 +2715,7 @@ void Draw_GUI(Window_State &Window)
         {
             continue;
         }
+        else if(Command.Kind == "Actor_Editor") { Ensure_GUI_Window(In_Window);Draw_Actor_Editor(Command.Name); }
         else if(Command.Kind == "Text")
         {
             Ensure_GUI_Window(In_Window);
@@ -3406,6 +3420,23 @@ void Draw_Mesh_Geometry(const Asset_State &Asset, const Mesh_State &Mesh)
     }
 }
 
+
+void Draw_Actor(const Asset_State &asset){
+    auto &actor=*asset.Actor;Renderer().Shader_File("");Renderer().Lighting(true);glDisable(GL_BLEND);glPolygonMode(GL_FRONT_AND_BACK,GL_FILL);
+    for(const auto &primitive:actor.primitives){
+        auto matrices=actor.Palette(primitive);std::vector<Modern_OpenGL::Mat4> palette;for(auto &m:matrices)palette.push_back({m});Renderer().Skin(palette);
+        std::array<float,4> color{0.7f,0.8f,0.7f,1};
+        if(primitive.material>=0){auto &m=actor.data->materials[primitive.material];std::copy_n(m.pbr_metallic_roughness.base_color_factor,4,color.data());}
+        auto c=asset.Actor_Colors.find(primitive.material);if(c!=asset.Actor_Colors.end())color=c->second;
+        Renderer().Color(color[0],color[1],color[2],color[3]);
+        auto override=asset.Actor_Textures.find(primitive.material);auto texture=Textures.find(override==asset.Actor_Textures.end()?asset.Texture:override->second);
+        bool textured=texture!=Textures.end()&&texture->second.Texture;Renderer().Texturing(textured);if(textured)glBindTexture(GL_TEXTURE_2D,texture->second.Texture);
+        Renderer().Begin(Modern_OpenGL::Primitive::Triangles);
+        for(auto index:primitive.indices){auto v=actor.Morphed(primitive,index);Renderer().Weights(v.joints,v.weights);Renderer().Normal(v.normal[0],v.normal[1],v.normal[2]);Renderer().UV(v.uv[0],v.uv[1]);Renderer().Vertex(v.position[0],v.position[1],v.position[2]);}
+        Renderer().End();Renderer().Skin({});
+    }
+}
+
 void Draw_Mesh_Asset(Window_State &Window, const Asset_State &Asset)
 {
     (void)Window;
@@ -3417,12 +3448,15 @@ void Draw_Mesh_Asset(Window_State &Window, const Asset_State &Asset)
     Renderer().Rotate(Asset.Roll, 0.0f, 0.0f, 1.0f);
     Renderer().Scale(Asset.Scale_X, Asset.Scale_Y, Asset.Scale_Z);
 
+    if(Asset.Actor)Draw_Actor(Asset);
     auto Mesh_It = Meshes.find(Asset.Mesh);
     if(Mesh_It != Meshes.end())
     {
         Draw_Mesh_Geometry(Asset, Mesh_It->second);
     }
 
+    if(Asset.Actor)for(const auto &attachment:Asset.Attachments){auto it=Assets.find(attachment.Asset);if(it==Assets.end())continue;
+        Renderer().Push();Renderer().Transform({Asset.Actor->world[Asset.Actor->Node(attachment.Node)]});Draw_Mesh_Asset(Window,it->second);Renderer().Pop();}
     for(const Asset_State &Part : Asset.Parts)
     {
         Draw_Mesh_Asset(Window, Part);
@@ -3956,8 +3990,12 @@ extern "C" void Load_Mesh(std::string Name, std::string File)
     Meshes[Name] = Load_Mesh_File(Mesh_Path + File);
 }
 
+extern "C" void Free_Texture(std::string Name);
 extern "C" void Load_Asset(std::string Name, std::string File)
 {
+    for(const auto &key:Assets[Name].Actor_Owned_Textures)Free_Texture(key);
+    Assets[Name].Actor_Owned_Textures.clear();Assets[Name].Actor_Textures.clear();Assets[Name].Actor_Colors.clear();
+    Assets[Name].Actor.reset();Assets[Name].Attachments.clear();
     Assets[Name].File = File;
     if(Extension_Of(File) == ".b3d")
     {
@@ -3995,6 +4033,7 @@ extern "C" void Free_Texture(std::string Name)
 
 extern "C" void Free_Asset(std::string Name)
 {
+    auto found=Assets.find(Name);if(found!=Assets.end())for(const auto &key:found->second.Actor_Owned_Textures)Free_Texture(key);
     Assets.erase(Name);
     if(Active_Asset == Name)
     {
@@ -5114,7 +5153,7 @@ extern "C" void Render()
                 Frame = Asset.Paste();
             }
             auto Texture_It = Textures.find(Frame ? Frame->Graphic : Asset.Texture);
-            if(Asset.Mesh.empty() && Texture_It != Textures.end() && Texture_It->second.Texture != 0)
+            if(!Asset.Actor && Asset.Mesh.empty() && Texture_It != Textures.end() && Texture_It->second.Texture != 0)
             {
                 auto Shader=Shaders.find(Asset.Shader);
                 Renderer().Shader_File(Shader==Shaders.end()?"":Shader->second);
@@ -5273,4 +5312,416 @@ extern "C" void Wait_Until_Close(std::string Name)
         Render();
         Update();
     }
+}
+
+extern "C" bool Capture_Frame(int *width,int *height,int *stride,const unsigned char **output) {
+  static std::vector<unsigned char> pixels, row;
+  if (!width || !height || !stride || !output || !SDL_GL_GetCurrentContext())
+    return false;
+  GLint viewport[4], pack = 4, buffer = 0;
+  glGetIntegerv(GL_VIEWPORT, viewport);
+  const int w = viewport[2], h = viewport[3];
+  if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || int64_t(w) * h > 33554432)
+    return false;
+  pixels.resize(size_t(w) * h * 4);
+  row.resize(size_t(w) * 4);
+  glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
+  glGetIntegerv(GL_READ_BUFFER, &buffer);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  GLint target = 0;
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &target);
+  if (target == 0)
+    glReadBuffer(GL_FRONT);
+  // Default framebuffer: last presented image. FBO: its selected color buffer.
+  glReadPixels(viewport[0], viewport[1], w, h, GL_RGBA, GL_UNSIGNED_BYTE,
+               pixels.data());
+  glPixelStorei(GL_PACK_ALIGNMENT, pack);
+  glReadBuffer(buffer);
+  if(glGetError()!=GL_NO_ERROR)return false;
+  for (int y = 0; y < h / 2; ++y) {
+    auto a = pixels.data() + size_t(y) * w * 4;
+    auto b = pixels.data() + size_t(h - 1 - y) * w * 4;
+    std::copy(a, a + w * 4, row.data());
+    std::copy(b, b + w * 4, a);
+    std::copy(row.begin(), row.end(), b);
+  }
+  *width=w;*height=h;*stride=w*4;*output=pixels.data();
+  return true;
+}
+
+static Bananas3D::Actor &Need_Actor(const std::string &name) {
+  auto it = Assets.find(name);
+  if (it == Assets.end() || !it->second.Actor)
+    throw std::runtime_error("Unknown 3D actor: " + name);
+  return *it->second.Actor;
+}
+extern "C" bool Load_Actor(std::string name, std::string file) {
+  auto actor =
+      std::make_shared<Bananas3D::Actor>(Normalize_Path(Mesh_Path + file));
+  Asset_State asset;
+  asset.File = file;
+  asset.Actor = std::move(actor);
+  // Decode glTF base-color images with the existing SDL_image texture path.
+  for (size_t i = 0; i < asset.Actor->data->materials_count; ++i) {
+    auto &material = asset.Actor->data->materials[i];
+    auto texture = material.pbr_metallic_roughness.base_color_texture.texture;
+    if (!texture || !texture->image)
+      continue;
+    auto image = texture->image;
+    GLuint id = 0;
+    if (image->buffer_view) {
+      auto bytes = cgltf_buffer_view_data(image->buffer_view);
+      if (bytes && image->buffer_view->size <= size_t(INT_MAX)) {
+        auto rw = SDL_RWFromConstMem(bytes, int(image->buffer_view->size));
+        auto surface = rw ? IMG_Load_RW(rw, 1) : nullptr;
+        if (surface) {
+          id = Create_GL_Texture_From_Surface(surface);
+          SDL_FreeSurface(surface);
+        }
+      }
+    } else if (image->uri && std::string(image->uri).find("data:") != 0)
+      id = Load_GL_Texture_File(
+          (fs::path(Mesh_Path + file).parent_path() / image->uri).string());
+    if (id) {
+      std::string key = "Actor." + name + "." + std::to_string(i);
+      auto old = Textures.find(key);
+      if (old != Textures.end())
+        Destroy_Texture(old->second);
+      Textures[key] = {"", id, 0, 0};
+      asset.Actor_Textures[int(i)] = key;
+      asset.Actor_Owned_Textures.push_back(key);
+    }
+  }
+  // Existing actor stays usable if parsing failed above.
+  auto old = Assets.find(name);
+  if (old != Assets.end())
+    for (auto &key : old->second.Actor_Owned_Textures)
+      if (std::find(asset.Actor_Owned_Textures.begin(),
+                    asset.Actor_Owned_Textures.end(),
+                    key) == asset.Actor_Owned_Textures.end())
+        Free_Texture(key);
+  Assets[name] = std::move(asset);
+  return true;
+}
+extern "C" bool Play_Actor_Clip(std::string name, std::string clip,
+                                double blend) {
+  Need_Actor(name).Play(clip, blend);
+  return true;
+}
+extern "C" void Step_Actor(std::string name, double dt) {
+  Need_Actor(name).Step(dt);
+}
+extern "C" void Seek_Actor(std::string name, double seconds) {
+  if (!std::isfinite(seconds) || seconds < 0)
+    throw std::runtime_error("Invalid actor seek");
+  auto &a = Need_Actor(name);
+  a.time = seconds;
+  a.elapsed = a.fade;
+  a.Evaluate();
+}
+extern "C" void Actor_Playback(std::string name, double speed, bool loop,
+                               bool playing) {
+  if (!std::isfinite(speed) || speed < 0)
+    throw std::runtime_error("Invalid actor speed");
+  auto &a = Need_Actor(name);
+  a.speed = speed;
+  a.loop = loop;
+  a.playing = playing;
+}
+extern "C" std::string Actor_Info(std::string name, std::string field) {
+  auto &a = Need_Actor(name);
+  std::ostringstream out;
+  if (field == "Clips")
+    for (size_t i = 0; i < a.data->animations_count; ++i)
+      out << a.ClipName(i) << "\n";
+  else if (field == "Nodes")
+    for (size_t i = 0; i < a.data->nodes_count; ++i)
+      out << a.Name(a.data->nodes[i].name, i) << "\n";
+  else if (field == "Time")
+    out << a.time;
+  else if (field == "Clip")
+    out << (a.clip < 0 ? "" : a.ClipName(a.clip));
+  else if (field == "Diagnostics")
+    out << Assets.at(name).Actor_Status;
+  else if (field == "Clip_Durations")
+    for (size_t i = 0; i < a.data->animations_count; ++i)
+      out << i << " " << std::quoted(a.ClipName(i)) << " " << a.Duration(i) << "\n";
+  else if (field == "Materials")
+    for (size_t i = 0; i < a.data->materials_count; ++i)
+      out << i << " " << a.Name(a.data->materials[i].name, i) << "\n";
+  return out.str();
+}
+extern "C" void Set_Actor_Morph(std::string name, std::string morph,
+                                float weight) {
+  auto &a = Need_Actor(name);
+  if (!std::isfinite(weight) || weight < 0 || weight > 1)
+    throw std::runtime_error("Morph weight must be 0..1");
+  bool found = false;
+  for (auto &p : a.primitives) {
+    auto mesh = a.data->nodes[p.node].mesh;
+    for (size_t i = 0; i < p.morphs.size(); ++i)
+      if ((i < mesh->target_names_count ? a.Name(mesh->target_names[i], i)
+                                        : std::to_string(i)) == morph)
+        found = true;
+  }
+  if (!found)
+    throw std::runtime_error("Unknown morph target");
+  a.morph[morph] = weight;
+}
+extern "C" void Set_Actor_Proportion(std::string name, std::string node,
+                                     float x, float y, float z) {
+  auto &a = Need_Actor(name);
+  for (float f : {x, y, z})
+    if (!std::isfinite(f) || f < 0.1f || f > 4)
+      throw std::runtime_error("Actor scale must be 0.1..4");
+  a.proportions[a.Node(node)] = {x, y, z};
+  a.Evaluate();
+}
+extern "C" void Actor_Material(std::string name, int slot, std::string texture,
+                               float r, float g, float b) {
+  auto &a = Need_Actor(name);
+  if (slot < 0 || slot >= int(a.data->materials_count))
+    throw std::runtime_error("Unknown actor material slot");
+  for (float f : {r, g, b})
+    if (!std::isfinite(f) || f < 0 || f > 1)
+      throw std::runtime_error("Actor color must be 0..1");
+  if (!texture.empty() && !Textures.count(texture))
+    throw std::runtime_error("Load actor texture first");
+  Assets[name].Actor_Textures[slot] = texture;
+  Assets[name].Actor_Colors[slot] = {r, g, b, 1};
+}
+extern "C" void Attach_Actor(std::string name, std::string child,
+                             std::string node) {
+  auto &a = Need_Actor(name);
+  a.Node(node);
+  auto it = Assets.find(child);
+  if (child == name || it == Assets.end() || !it->second.Attachments.empty())
+    throw std::runtime_error("Invalid attachment; nesting unsupported");
+  for (auto &item : Assets)
+    for (auto &attachment : item.second.Attachments)
+      if (attachment.Asset == name || attachment.Asset == child)
+        throw std::runtime_error("Asset already attached");
+  Assets[name].Attachments.push_back({child, node});
+}
+extern "C" void Detach_Actor(std::string name, std::string child) {
+  Need_Actor(name);
+  auto &v = Assets[name].Attachments;
+  v.erase(std::remove_if(v.begin(), v.end(),
+                         [&](auto &a) { return a.Asset == child; }),
+          v.end());
+}
+extern "C" void GUI_Actor_Editor(std::string name) {
+  Need_Actor(name);
+  GUI_Command command;
+  command.Kind = "Actor_Editor";
+  command.Name = name;
+  GUI_Commands.push_back(std::move(command));
+}
+extern "C" void Save_Actor_Profile(std::string name, std::string file);
+extern "C" void Load_Actor_Profile(std::string name, std::string file);
+void Draw_Actor_Editor(std::string name) {
+  // Keep the old player alive while a model/profile replacement is queued.
+  auto player = Assets.at(name).Actor;
+  auto &a = *player;
+  ImGui::PushID(name.c_str());
+  ImGui::Text("Actor: %s", name.c_str());
+  auto &asset = Assets.at(name);
+  ImGui::TextWrapped("%s", asset.Actor_Status.c_str());
+  if (ImGui::BeginCombo("Model", asset.File.c_str())) {
+    std::string chosen;
+    try {
+      std::vector<std::string> models;
+      for (const auto &entry : fs::recursive_directory_iterator(fs::u8path(Mesh_Path))) {
+        const auto extension = entry.path().extension().string();
+        if (entry.is_regular_file() && (extension == ".glb" || extension == ".gltf"))
+          models.push_back(fs::relative(entry.path(),fs::u8path(Mesh_Path)).generic_string());
+      }
+      std::sort(models.begin(), models.end());
+      for (const auto &model : models)
+        if (ImGui::Selectable(model.c_str(), model == asset.File)) chosen = model;
+    } catch (const std::exception &e) { asset.Actor_Status = e.what(); }
+    ImGui::EndCombo();
+    if (!chosen.empty()) {
+      auto previous = asset;
+      try {
+        Load_Actor(name, chosen);
+        auto &replacement = Assets.at(name);
+        replacement.X=previous.X; replacement.Y=previous.Y; replacement.Z=previous.Z;
+        replacement.Scale_X=previous.Scale_X; replacement.Scale_Y=previous.Scale_Y; replacement.Scale_Z=previous.Scale_Z;
+        replacement.Yaw=previous.Yaw; replacement.Pitch=previous.Pitch; replacement.Roll=previous.Roll;
+        replacement.Actor_Profile_Path=previous.Actor_Profile_Path;
+        replacement.Actor_Status="Loaded " + chosen + "\n" + replacement.Actor_Status;
+      } catch (const std::exception &e) { Assets.at(name).Actor_Status=e.what(); }
+      ImGui::PopID(); return;
+    }
+  }
+  if (!asset.Actor_Profile_Path[0]) {
+    auto path = name + ".profile";
+    std::copy_n(path.c_str(), std::min(path.size(), asset.Actor_Profile_Path.size()-1), asset.Actor_Profile_Path.data());
+  }
+  ImGui::InputText("Profile path", asset.Actor_Profile_Path.data(), asset.Actor_Profile_Path.size());
+  const bool save = ImGui::Button("Save profile"); ImGui::SameLine();
+  const bool load = ImGui::Button("Load profile");
+  if (save || load) {
+    const std::string path = asset.Actor_Profile_Path.data();
+    try {
+      if (save) Save_Actor_Profile(name,path); else Load_Actor_Profile(name,path);
+      Assets.at(name).Actor_Status=(save ? "Saved " : "Loaded ") + fs::absolute(fs::u8path(path)).string();
+    } catch (const std::exception &e) { Assets.at(name).Actor_Status=e.what(); }
+    ImGui::PopID(); return;
+  }
+  for (size_t i = 0; i < a.data->animations_count; ++i) {
+    auto clip = a.ClipName(i);
+    if (ImGui::Button(clip.c_str()))
+      a.Play(clip, 0.25);
+  }
+  ImGui::Checkbox("Playing", &a.playing);
+  ImGui::Checkbox("Loop", &a.loop);
+  float speed = float(a.speed);
+  if (ImGui::SliderFloat("Speed", &speed, 0, 3))
+    a.speed = speed;
+  if (a.clip >= 0) {
+    float time = float(a.time), duration = float(a.Duration(a.clip));
+    if (ImGui::SliderFloat("Time", &time, 0, duration)) {
+      a.time = time;
+      a.elapsed = a.fade;
+      a.Evaluate();
+    }
+  }
+  std::set<std::string> shown;
+  for (auto &p : a.primitives) {
+    auto mesh = a.data->nodes[p.node].mesh;
+    for (size_t i = 0; i < p.morphs.size(); ++i) {
+      auto morph = i < mesh->target_names_count
+                       ? a.Name(mesh->target_names[i], i)
+                       : std::to_string(i);
+      if (!shown.insert(morph).second)
+        continue;
+      float value = a.morph.count(morph) ? a.morph[morph] : 0;
+      if (ImGui::SliderFloat(morph.c_str(), &value, 0, 1))
+        a.morph[morph] = value;
+    }
+  }
+  if (ImGui::TreeNode("Bone proportions")) {
+    for (size_t i = 0; i < a.pose.size(); ++i) {
+      auto node = a.Name(a.data->nodes[i].name, i);
+      auto it = a.proportions.find(i);
+      auto scale = it == a.proportions.end() ? std::array<float, 3>{1, 1, 1}
+                                             : it->second;
+      if (ImGui::SliderFloat3(node.c_str(), scale.data(), 0.5f, 1.5f)) {
+        a.proportions[i] = scale;
+        a.Evaluate();
+      }
+    }
+    ImGui::TreePop();
+  }
+  if (ImGui::TreeNode("Materials")) {
+    for (size_t i = 0; i < a.data->materials_count; ++i) {
+      ImGui::PushID(int(i));
+      auto &asset = Assets[name];
+      auto it = asset.Actor_Colors.find(int(i));
+      std::array<float, 4> color;
+      std::copy_n(a.data->materials[i].pbr_metallic_roughness.base_color_factor, 4, color.data());
+      if (it != asset.Actor_Colors.end())
+        color = it->second;
+      if (ImGui::ColorEdit3(a.Name(a.data->materials[i].name, i).c_str(),
+                            color.data()))
+        asset.Actor_Colors[int(i)] = color;
+      auto selected = asset.Actor_Textures[int(i)];
+      if (ImGui::BeginCombo("Texture", selected.c_str())) {
+        if (ImGui::Selectable("Default", selected.empty()))
+          asset.Actor_Textures[int(i)] = "";
+        for (auto &texture : Textures)
+          if (ImGui::Selectable(texture.first.c_str(),
+                                selected == texture.first))
+            asset.Actor_Textures[int(i)] = texture.first;
+        ImGui::EndCombo();
+      }
+      ImGui::PopID();
+    }
+    ImGui::TreePop();
+  }
+  ImGui::PopID();
+}
+
+extern "C" void Save_Actor_Profile(std::string name, std::string file) {
+  auto &a = Need_Actor(name);
+  std::ofstream out(fs::u8path(file));
+  if (!out)
+    throw std::runtime_error("Cannot write actor profile");
+  out << "Appeal_Actor_Profile 1 " << std::quoted(Assets[name].File) << "\n"
+      << std::setprecision(9);
+  for (auto &entry : a.morph)
+    out << "Morph " << std::quoted(entry.first) << " " << entry.second << "\n";
+  for (auto &entry : a.proportions)
+    out << "Scale "
+        << std::quoted(a.Name(a.data->nodes[entry.first].name, entry.first))
+        << " " << entry.second[0] << " " << entry.second[1] << " "
+        << entry.second[2] << "\n";
+  std::set<int> slots;
+  for (auto &e : Assets[name].Actor_Colors)
+    slots.insert(e.first);
+  for (auto &e : Assets[name].Actor_Textures)
+    slots.insert(e.first);
+  for (int slot : slots) {
+    auto color = Assets[name].Actor_Colors.count(slot)
+                     ? Assets[name].Actor_Colors[slot]
+                     : std::array<float, 4>{1, 1, 1, 1};
+    auto texture = Assets[name].Actor_Textures[slot];
+    if(!Assets[name].Actor_Colors.count(slot))std::copy_n(a.data->materials[slot].pbr_metallic_roughness.base_color_factor,4,color.data());
+    out << "Material " << slot << " " << std::quoted(texture) << " " << color[0]
+        << " " << color[1] << " " << color[2] << "\n";
+  }
+  out.flush();
+  if (!out)
+    throw std::runtime_error("Actor profile write failed");
+}
+extern "C" void Load_Actor_Profile(std::string name, std::string file) {
+  Need_Actor(name);
+  auto original = Assets[name];
+  auto copy = original;
+  copy.Actor = std::make_shared<Bananas3D::Actor>(*original.Actor);
+  std::ifstream in(fs::u8path(file));
+  std::string magic, base;
+  int version = 0;
+  in >> magic >> version >> std::quoted(base);
+  if (!in || magic != "Appeal_Actor_Profile" || version != 1 ||
+      base != original.File)
+    throw std::runtime_error("Invalid actor profile/base model mismatch");
+  copy.Actor->morph.clear();
+  copy.Actor->proportions.clear();
+  copy.Actor_Colors.clear();
+  copy.Actor_Textures.clear();
+  copy.Actor->Evaluate();
+  Assets[name] = copy;
+  try {
+    std::string tag;
+    while (in >> tag) {
+      std::string node;
+      float x, y, z;
+      if (tag == "Morph") {
+        in >> std::quoted(node) >> x;
+        if (!in)
+          throw std::runtime_error("Invalid profile morph");
+        Set_Actor_Morph(name, node, x);
+      } else if (tag == "Scale") {
+        in >> std::quoted(node) >> x >> y >> z;
+        if (!in)
+          throw std::runtime_error("Invalid profile scale");
+        Set_Actor_Proportion(name, node, x, y, z);
+      } else if (tag == "Material") {
+        int slot;
+        in >> slot >> std::quoted(node) >> x >> y >> z;
+        if (!in)
+          throw std::runtime_error("Invalid profile material");
+        Actor_Material(name, slot, node, x, y, z);
+      } else
+        throw std::runtime_error("Unknown actor profile entry");
+    }
+    if (!in.eof())
+      throw std::runtime_error("Profile read error");
+  } catch (...) {
+    Assets[name] = std::move(original);
+    throw;
+  }
 }
