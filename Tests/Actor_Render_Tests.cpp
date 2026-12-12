@@ -179,6 +179,26 @@ int main(int argc, char **argv) try {
   CHECK(Read() != attached);
   Fn<void (*)(std::string, std::string)>(p, "Detach_Actor")("Test", "Tool");
   Fn<void (*)(std::string)>(p, "Free_Asset")("Tool");
+  // Wardrobe changes are atomic across slots, including a late invalid row.
+  auto materials=Fn<bool (*)(std::string,std::string)>(p,"Actor_Materials");
+  CHECK(info("Test","Model")=="Fixture.glb");
+  render(); auto beforeMaterials=Read();
+  CHECK(!materials("Test","0 \"Blue\" 1 1 1\n99 \"\" 1 1 1"));
+  render(); CHECK(Read()==beforeMaterials);
+  CHECK(materials("Test","0 \"Blue\" 1 1 1"));
+  render(); auto wardrobePixels=Read();
+  size_t wardrobeBlue=0;
+  for(size_t i=0;i<wardrobePixels.size();i+=4)
+    if(wardrobePixels[i+2]>40 && wardrobePixels[i]<10 && wardrobePixels[i+1]<10) ++wardrobeBlue;
+  CHECK(wardrobeBlue>800);
+  CHECK(!Fn<bool (*)(std::string,std::string)>(p,"Try_Load_Texture")("Blue","Missing.png"));
+  render(); CHECK(Read()==wardrobePixels);
+  CHECK(!materials("Test","0 \"Missing\" 1 1 1"));
+  render(); CHECK(Read()==wardrobePixels);
+  CHECK(!materials("Test","0 \"\" 1 0 0\n0 \"\" 0 1 0"));
+  render(); CHECK(Read()==wardrobePixels);
+  material("Test",0,"",.1f,.9f,.2f);
+  std::cout << "ACTOR_MATERIAL_SET_ATOMIC_RENDER_PASSED\n";
   // Queue the real Dear ImGui editor in its regular frame lifecycle.
   Fn<void (*)(bool)>(p, "Set_GUI_Visible")(true);
   Fn<void (*)(std::string)>(p, "GUI_Begin")("Actor Customization");

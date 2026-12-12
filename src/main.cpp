@@ -2605,6 +2605,8 @@ void Run_Window_Function(const std::string &Name, bool Opening)
 
 
 void Draw_Actor_Editor(std::string name);
+#include "../../../../Modules/Appeal_Module_Graphics/src/Storyboard_UI.h"
+
 void Draw_GUI(Window_State &Window)
 {
     if(!Ensure_ImGui(Window)) return;
@@ -2752,6 +2754,11 @@ void Draw_GUI(Window_State &Window)
             continue;
         }
         else if(Command.Kind == "Actor_Editor") { Ensure_GUI_Window(In_Window);Draw_Actor_Editor(Command.Name); }
+        else if(Command.Kind == "Storyboard")
+        {
+            Ensure_GUI_Window(In_Window);
+            Storyboard_UI::Render(Command.Name);
+        }
         else if(Command.Kind == "Text")
         {
             Ensure_GUI_Window(In_Window);
@@ -3992,27 +3999,34 @@ extern "C" void Video_Release(const char *Name)
     auto It=Textures.find(Name);if(It!=Textures.end()){Destroy_Texture(It->second);Textures.erase(It);}
 }
 
-extern "C" void Load_Texture(std::string Name, std::string File)
+extern "C" bool Try_Load_Texture(std::string Name, std::string File)
 {
-    if(!Ensure_SDL()) return;
+    if(!Ensure_SDL()) return false;
 
     Window_State *Window = Render_Window();
     if(Window == nullptr)
     {
         if(DEBUG) std::cout << "Load_Texture needs a window before loading: " << Name << std::endl;
-        return;
+        return false;
     }
 
-    Texture_State &State = Textures[Name];
-    Destroy_Texture(State);
+    Texture_State State;
     State.File = Texture_Path + File;
 
-    SDL_GL_MakeCurrent(Window->Window, Window->GL_Context);
+    if(SDL_GL_MakeCurrent(Window->Window, Window->GL_Context)!=0) return false;
     State.Texture = Load_GL_Texture_File(State.File, &State.Width, &State.Height);
     if(State.Texture == 0)
     {
-        return;
+        return false;
     }
+    auto existing=Textures.find(Name);
+    if(existing!=Textures.end()) Destroy_Texture(existing->second);
+    Textures[Name]=std::move(State);
+    return true;
+}
+extern "C" void Load_Texture(std::string Name, std::string File)
+{
+    Try_Load_Texture(Name,File);
 }
 
 extern "C" void Load_Font(std::string Name, std::string File, int Size)
@@ -5518,6 +5532,8 @@ extern "C" std::string Actor_Info(std::string name, std::string field) {
     out << (a.clip < 0 ? "" : a.ClipName(a.clip));
   else if (field == "Diagnostics")
     out << Assets.at(name).Actor_Status;
+  else if (field == "Model")
+    out << Assets.at(name).File;
   else if (field == "Clip_Durations")
     for (size_t i = 0; i < a.data->animations_count; ++i)
       out << i << " " << std::quoted(a.ClipName(i)) << " " << a.Duration(i) << "\n";
@@ -5560,10 +5576,44 @@ extern "C" void Actor_Material(std::string name, int slot, std::string texture,
   for (float f : {r, g, b})
     if (!std::isfinite(f) || f < 0 || f > 1)
       throw std::runtime_error("Actor color must be 0..1");
-  if (!texture.empty() && !Textures.count(texture))
+  if (!texture.empty() && (!Textures.count(texture) || !Textures.at(texture).Texture))
     throw std::runtime_error("Load actor texture first");
   Assets[name].Actor_Textures[slot] = texture;
   Assets[name].Actor_Colors[slot] = {r, g, b, 1};
+}
+// A complete material set becomes visible together; a late invalid entry must
+// not leave half a wardrobe applied. Textures remain caller-owned.
+extern "C" bool Actor_Materials(std::string name, std::string description) {
+  Need_Actor(name);
+  auto &asset = Assets.at(name);
+  auto textures = asset.Actor_Textures;
+  auto colors = asset.Actor_Colors;
+  try {
+    std::istringstream input(description);
+    std::string line;
+    std::set<int> slots;
+    while (std::getline(input, line)) {
+      if (line.empty()) continue;
+      std::istringstream row(line);
+      int slot;
+      std::string texture;
+      float r,g,b;
+      if (!(row >> slot >> std::quoted(texture) >> r >> g >> b))
+        throw std::runtime_error("Invalid material set entry");
+      row >> std::ws;
+      if (!row.eof() || !slots.insert(slot).second)
+        throw std::runtime_error("Duplicate slot or trailing material set data");
+      Actor_Material(name,slot,texture,r,g,b);
+    }
+    if (slots.empty() || input.bad()) throw std::runtime_error("Empty/unreadable material set");
+    asset.Actor_Status = "Material set applied.";
+    return true;
+  } catch (const std::exception &e) {
+    asset.Actor_Textures.swap(textures);
+    asset.Actor_Colors.swap(colors);
+    asset.Actor_Status = e.what();
+    return false;
+  }
 }
 extern "C" void Attach_Actor(std::string name, std::string child,
                              std::string node) {
