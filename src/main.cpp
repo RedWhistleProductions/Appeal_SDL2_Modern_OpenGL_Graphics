@@ -105,6 +105,12 @@ struct Window_State
     int View_H = 0;
     bool Custom_Viewport = false;
     GLuint Editor_Texture = 0, Editor_FBO = 0, Editor_Depth = 0;
+#ifdef __ANDROID__
+    GLuint Mobile_FBO=0,Mobile_Color=0,Mobile_Depth=0;
+    int Mobile_Width=0,Mobile_Height=0;
+    GLint Mobile_Default_FBO=0;
+    bool Mobile_Target_Active=false;
+#endif
     bool Perspective = true;
     float Fovy = 45.0f;
     float Near = 0.1f;
@@ -154,6 +160,14 @@ struct Asset_State : public Bananas::Part
     std::string Shader;
     std::string Mesh;
     std::vector<Asset_State> Parts;
+#ifdef __ANDROID__
+    // Bounds apply only to ordinary top-level GLB actors, never attachments,
+    // morphs, or custom geometry. Mutable skeletal poses use live palettes.
+    std::vector<std::array<float,6>> Android_Primitive_Bounds;
+    float Android_Static_Radius = -1;
+    std::vector<std::array<float,4>> Android_Static_Primitive_Spheres;
+    bool Android_Bounds_Valid = false;
+#endif
     float Yaw = 0.0f;
     float Roll = 0.0f;
     float Scale_X = 1.0f;
@@ -455,6 +469,12 @@ std::string Extension_Of(std::string File)
 
 #ifdef __ANDROID__
 static int Android_Texture_Override=0;
+static int Mobile_Render_Scale=100;
+extern "C" void Set_Render_Scale(int percent) {
+    if(percent<50||percent>100)throw std::runtime_error("Render scale must be 50-100 percent");
+    Mobile_Render_Scale=percent;
+}
+extern "C" int Render_Scale(){return Mobile_Render_Scale;}
 extern "C" void Set_Texture_Max_Size(int pixels) {
     if(pixels!=0&&(pixels<256||pixels>8192))throw std::runtime_error("Texture max size must be 0 (auto), or 256-8192");
     Android_Texture_Override=pixels;
@@ -643,6 +663,10 @@ void Set_Viewport_Projection(const Window_State &Window)
     int View_Y = Window.View_Y;
     if(View_H <= 0) View_H = 1;
 
+#ifdef __ANDROID__
+    if(Window.Mobile_Target_Active)glViewport(0,0,Window.Mobile_Width,Window.Mobile_Height);
+    else
+#endif
     glViewport(View_X, View_Y, View_W, View_H);
     Renderer().Matrix_Mode(Modern_OpenGL::Matrix::Projection);
     Renderer().Identity();
@@ -751,6 +775,53 @@ extern "C" bool Window_Open(std::string Name)
     return Window_Exists(Name);
 }
 
+#ifdef __ANDROID__
+static void Mobile_Destroy_Target(Window_State &state){
+    if(state.Mobile_Color)glDeleteRenderbuffers(1,&state.Mobile_Color);
+    if(state.Mobile_Depth)glDeleteRenderbuffers(1,&state.Mobile_Depth);
+    if(state.Mobile_FBO)glDeleteFramebuffers(1,&state.Mobile_FBO);
+    state.Mobile_Color=state.Mobile_Depth=state.Mobile_FBO=0;
+    state.Mobile_Width=state.Mobile_Height=0;
+    state.Mobile_Target_Active=false;
+}
+static bool Mobile_Begin_Target(Window_State &state){
+    if(Mobile_Render_Scale>=100||state.Custom_Viewport||!state.Perspective||GUI_Editor_Mode)return false;
+    int w=std::max(1,state.Width*Mobile_Render_Scale/100);
+    int h=std::max(1,state.Height*Mobile_Render_Scale/100);
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING,&state.Mobile_Default_FBO);
+    if(w!=state.Mobile_Width||h!=state.Mobile_Height||!state.Mobile_FBO){
+        Mobile_Destroy_Target(state);
+        glGenFramebuffers(1,&state.Mobile_FBO);glBindFramebuffer(GL_FRAMEBUFFER,state.Mobile_FBO);
+        glGenRenderbuffers(1,&state.Mobile_Color);glBindRenderbuffer(GL_RENDERBUFFER,state.Mobile_Color);
+        glRenderbufferStorage(GL_RENDERBUFFER,GL_RGBA8,w,h);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_RENDERBUFFER,state.Mobile_Color);
+        glGenRenderbuffers(1,&state.Mobile_Depth);glBindRenderbuffer(GL_RENDERBUFFER,state.Mobile_Depth);
+        glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH_COMPONENT24,w,h);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,state.Mobile_Depth);
+        if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE){
+            glBindFramebuffer(GL_FRAMEBUFFER,state.Mobile_Default_FBO);
+            Mobile_Destroy_Target(state);
+            Mobile_Render_Scale=100;return false;
+        }
+        state.Mobile_Width=w;state.Mobile_Height=h;
+        __android_log_print(ANDROID_LOG_INFO,"AppealGLES","ANDROID_RENDER_SCALE %dx%d -> %dx%d (%d%%)",state.Width,state.Height,w,h,Mobile_Render_Scale);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER,state.Mobile_FBO);
+    state.Mobile_Target_Active=true;
+    return true;
+}
+static void Mobile_End_Target(Window_State &state){
+    if(!state.Mobile_Target_Active)return;
+    // Blit actual lower-resolution scene only; ImGui, text and touch
+    // controls remain the native drawable size and coordinate system.
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,state.Mobile_FBO);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER,state.Mobile_Default_FBO);
+    glBlitFramebuffer(0,0,state.Mobile_Width,state.Mobile_Height,0,0,state.Width,state.Height,GL_COLOR_BUFFER_BIT,GL_LINEAR);
+    glBindFramebuffer(GL_FRAMEBUFFER,state.Mobile_Default_FBO);
+    state.Mobile_Target_Active=false;
+    glViewport(0,0,state.Width,state.Height);
+}
+#endif
 void Destroy_Window(Window_State &State)
 {
 #ifdef __MINGW32__
@@ -769,6 +840,9 @@ void Destroy_Window(Window_State &State)
     if(State.GL_Context != nullptr)
     {
         SDL_GL_MakeCurrent(State.Window,State.GL_Context);
+#ifdef __ANDROID__
+        Mobile_Destroy_Target(State);
+#endif
         if(State.Editor_Texture) glDeleteTextures(1,&State.Editor_Texture);
         if(State.Editor_Depth && Editor_Delete_Depth) Editor_Delete_Depth(1,&State.Editor_Depth);
         if(State.Editor_FBO && Editor_Delete_FBO) Editor_Delete_FBO(1,&State.Editor_FBO);
@@ -3560,12 +3634,127 @@ void Draw_Mesh_Geometry(const Asset_State &Asset, const Mesh_State &Mesh)
 }
 
 
-void Draw_Actor(const Asset_State &asset){
+
+#ifdef __ANDROID__
+// Radius about the local actor origin enclosing each primitive's transformed
+// AABB. With normalized non-negative skin weights, a weighted blend of points
+// lies inside the convex sphere enclosing every joint-transformed corner.
+static float Android_Actor_Radius(Asset_State &asset)
+{
+    auto &actor=*asset.Actor;
+    float maximum=0;
+    for(size_t n=0;n<actor.primitives.size();++n){
+        auto &primitive=actor.primitives[n];
+        auto &b=asset.Android_Primitive_Bounds[n];
+        auto palette=actor.Palette(primitive);
+        for(auto &m:palette){
+            for(int i=0;i<8;++i){
+                const float x=b[(i&1)?3:0],y=b[(i&2)?4:1],z=b[(i&4)?5:2];
+                const float tx=m[0]*x+m[4]*y+m[8]*z+m[12];
+                const float ty=m[1]*x+m[5]*y+m[9]*z+m[13];
+                const float tz=m[2]*x+m[6]*y+m[10]*z+m[14];
+                maximum=std::max(maximum,tx*tx+ty*ty+tz*tz);
+            }
+        }
+    }
+    return std::sqrt(maximum)*1.02f+.10f;
+}
+static void Android_Prepare_Actor_Bounds(Asset_State &asset)
+{
+    auto &actor=*asset.Actor;
+    for(auto &primitive:actor.primitives){
+        if(primitive.vertices.empty()||!primitive.morphs.empty())return;
+        auto q=primitive.vertices.front().position;
+        std::array<float,6> b={q[0],q[1],q[2],q[0],q[1],q[2]};
+        bool skin=actor.data->nodes[primitive.node].skin!=nullptr;
+        for(auto &v:primitive.vertices){
+            for(int i=0;i<3;++i){b[i]=std::min(b[i],v.position[i]);b[i+3]=std::max(b[i+3],v.position[i]);}
+            if(skin){
+                float w=0;for(float x:v.weights){if(x<0)return;w+=x;}
+                if(std::abs(w-1)>0.002f)return;
+            }
+        }
+        asset.Android_Primitive_Bounds.push_back(b);
+    }
+    if(actor.primitives.empty())return;
+    asset.Android_Bounds_Valid=true;
+    if(actor.data->animations_count==0&&actor.data->skins_count==0){
+        asset.Android_Static_Radius=Android_Actor_Radius(asset);
+        // Per-primitive local spheres avoid sending invisible furniture and
+        // building components to low-end GPUs even when the building is visible.
+        for(size_t n=0;n<actor.primitives.size();++n){
+            auto &b=asset.Android_Primitive_Bounds[n];
+            auto &m=actor.world[actor.primitives[n].node];
+            const float x=(b[0]+b[3])*.5f,y=(b[1]+b[4])*.5f,z=(b[2]+b[5])*.5f;
+            std::array<float,4> sphere={m[0]*x+m[4]*y+m[8]*z+m[12],m[1]*x+m[5]*y+m[9]*z+m[13],m[2]*x+m[6]*y+m[10]*z+m[14],0};
+            float maximum=0;
+            for(int i=0;i<8;++i){
+                const float dx=b[(i&1)?3:0]-x,dy=b[(i&2)?4:1]-y,dz=b[(i&4)?5:2]-z;
+                const float tx=m[0]*dx+m[4]*dy+m[8]*dz;
+                const float ty=m[1]*dx+m[5]*dy+m[9]*dz;
+                const float tz=m[2]*dx+m[6]*dy+m[10]*dz;
+                maximum=std::max(maximum,tx*tx+ty*ty+tz*tz);
+            }
+            sphere[3]=std::sqrt(maximum)*1.02f+.05f;
+            asset.Android_Static_Primitive_Spheres.push_back(sphere);
+        }
+    }
+}
+static bool Android_Sphere_Culled(const Window_State &window,Vec3 center,float radius)
+{
+    if(!window.Perspective)return false;
+    // Exact same handedness and yaw/pitch/roll order as Set_Model_View.
+    center={center.X-window.Camera_Location.X,center.Y-window.Camera_Location.Y,-(center.Z-window.Camera_Location.Z)};
+    center=Rotate_Point(center,-window.Camera_Orientation.X,-window.Camera_Orientation.Y,-window.Camera_Orientation.Z);
+    const float depth=-center.Z;
+    const float h=std::tan(Degrees_To_Radians(window.Fovy)*.5f);
+    const float w=h*float(window.View_W>0?window.View_W:window.Width)/float(std::max(1,window.View_H>0?window.View_H:window.Height));
+    // Signed plane distances, with 5% margin to avoid edge popping. Do not
+    // discard until the entire conservative sphere is outside a clip plane.
+    radius=radius*1.05f+.05f;
+    return depth+radius<window.Near||depth-radius>window.Far||
+        std::abs(center.X)-w*depth>radius*std::sqrt(1+w*w)||
+        std::abs(center.Y)-h*depth>radius*std::sqrt(1+h*h);
+}
+static bool Android_Actor_Culled(const Window_State &window,Asset_State &asset)
+{
+    if(!window.Perspective||!asset.Actor||!asset.Android_Bounds_Valid||
+       !asset.Attachments.empty()||!asset.Parts.empty()||!asset.Mesh.empty()||
+       !asset.Actor->proportions.empty()||!asset.Actor->morph.empty())return false;
+    float radius=asset.Android_Static_Radius>=0?asset.Android_Static_Radius:Android_Actor_Radius(asset);
+    radius*=std::max({std::abs(asset.Scale_X),std::abs(asset.Scale_Y),std::abs(asset.Scale_Z)});
+    return Android_Sphere_Culled(window,{asset.X,asset.Y,asset.Z},radius);
+}
+static bool Android_Primitive_Culled(const Window_State &window,const Asset_State &asset,size_t index)
+{
+    if(index>=asset.Android_Static_Primitive_Spheres.size()||!asset.Actor->proportions.empty()||
+       !asset.Actor->morph.empty()||!asset.Attachments.empty()||!asset.Parts.empty())return false;
+    auto &sphere=asset.Android_Static_Primitive_Spheres[index];
+    Vec3 c={sphere[0]*asset.Scale_X,sphere[1]*asset.Scale_Y,sphere[2]*asset.Scale_Z};
+    // Model transform is Translate * Yaw * Pitch * Roll * Scale.
+    c=Rotate_Point(c,0,0,asset.Roll);
+    c=Rotate_Point(c,0,asset.Pitch,0);
+    c=Rotate_Point(c,asset.Yaw,0,0);
+    c.X+=asset.X;c.Y+=asset.Y;c.Z+=asset.Z;
+    return Android_Sphere_Culled(window,c,sphere[3]*std::max({std::abs(asset.Scale_X),std::abs(asset.Scale_Y),std::abs(asset.Scale_Z)}));
+}
+#endif
+
+void Draw_Actor(const Asset_State &asset,const Window_State &window,bool top_level){
     auto &actor=*asset.Actor;Renderer().Shader_File("");Renderer().Lighting(true);glDisable(GL_BLEND);
 #ifndef __ANDROID__
     glPolygonMode(GL_FRONT_AND_BACK,GL_FILL);
 #endif
+#ifdef __ANDROID__
+    size_t primitive_index=0;
+#else
+    (void)window;(void)top_level;
+#endif
     for(const auto &primitive:actor.primitives){
+#ifdef __ANDROID__
+        const size_t index=primitive_index++;
+        if(top_level&&Android_Primitive_Culled(window,asset,index))continue;
+#endif
         auto matrices=actor.Palette(primitive);std::vector<Modern_OpenGL::Mat4> palette;for(auto &m:matrices)palette.push_back({m});Renderer().Skin(palette);
         std::array<float,4> color{0.7f,0.8f,0.7f,1};
         if(primitive.material>=0){auto &m=actor.data->materials[primitive.material];std::copy_n(m.pbr_metallic_roughness.base_color_factor,4,color.data());}
@@ -3589,7 +3778,7 @@ void Draw_Actor(const Asset_State &asset){
     }
 }
 
-void Draw_Mesh_Asset(Window_State &Window, const Asset_State &Asset)
+void Draw_Mesh_Asset(Window_State &Window, const Asset_State &Asset,bool top_level=false)
 {
     (void)Window;
 
@@ -3600,7 +3789,7 @@ void Draw_Mesh_Asset(Window_State &Window, const Asset_State &Asset)
     Renderer().Rotate(Asset.Roll, 0.0f, 0.0f, 1.0f);
     Renderer().Scale(Asset.Scale_X, Asset.Scale_Y, Asset.Scale_Z);
 
-    if(Asset.Actor)Draw_Actor(Asset);
+    if(Asset.Actor)Draw_Actor(Asset,Window,top_level);
     auto Mesh_It = Meshes.find(Asset.Mesh);
     if(Mesh_It != Meshes.end())
     {
@@ -5317,6 +5506,9 @@ extern "C" void Render()
             State.Width=1400; State.Height=800;
             State.View_X=0; State.View_Y=0; State.View_W=1400; State.View_H=800;
         }
+#ifdef __ANDROID__
+        Mobile_Begin_Target(State);
+#endif
         glClearColor(State.Clear_Color.r / 255.0f, State.Clear_Color.g / 255.0f, State.Clear_Color.b / 255.0f, State.Clear_Color.a / 255.0f);
 #ifdef __ANDROID__
         glClearDepthf(1.0f);
@@ -5392,9 +5584,15 @@ extern "C" void Render()
                 Set_Viewport_Projection(State);
                 Set_Model_View(State);
             }
-            Draw_Mesh_Asset(State, Asset);
+#ifdef __ANDROID__
+            if(Android_Actor_Culled(State,Asset))continue;
+#endif
+            Draw_Mesh_Asset(State, Asset,true);
         }
 
+#ifdef __ANDROID__
+        Mobile_End_Target(State);
+#endif
         Set_2D_Projection(State);
         glDisable(GL_DEPTH_TEST);
         Renderer().Lighting(false);
@@ -5577,6 +5775,9 @@ extern "C" bool Load_Actor(std::string name, std::string file) {
   Asset_State asset;
   asset.File = file;
   asset.Actor = std::move(actor);
+#ifdef __ANDROID__
+  Android_Prepare_Actor_Bounds(asset);
+#endif
   // Decode glTF base-color images with the existing SDL_image texture path.
 #ifdef __ANDROID__
   std::map<const cgltf_image*,std::string> imageKeys;
