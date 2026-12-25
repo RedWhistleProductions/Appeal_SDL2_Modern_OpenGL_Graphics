@@ -454,21 +454,22 @@ struct Actor {
     }
     return result;
   }
-  Vertex Morphed(const Primitive &p, size_t index) const {
-    auto v = p.vertices[index];
+  std::vector<float> Morph_Weights(const Primitive &p) const {
+    std::vector<float> values(p.morphs.size());
     auto mesh = data->nodes[p.node].mesh;
-    for (size_t m = 0; m < p.morphs.size(); ++m) {
-      float w = m < pose[p.node].weights.size() ? pose[p.node].weights[m] : 0;
-      std::string name = m < mesh->target_names_count
-                             ? Name(mesh->target_names[m], m)
-                             : std::to_string(m);
-      auto it = morph.find(name);
-      if (it != morph.end())
-        w = it->second;
-      for (int k = 0; k < 3; ++k) {
-        v.position[k] += p.morphs[m][index][k] * w;
-        v.normal[k] += p.normals[m][index][k] * w;
-      }
+    for (size_t m=0; m<values.size(); ++m) {
+      float w=m<pose[p.node].weights.size()?pose[p.node].weights[m]:0;
+      const auto name=m<mesh->target_names_count?Name(mesh->target_names[m],m):std::to_string(m);
+      auto it=morph.find(name); if(it!=morph.end())w=it->second;
+      values[m]=w;
+    }
+    return values;
+  }
+  Vertex Morphed(const Primitive &p,size_t index,const std::vector<float>& weights) const {
+    auto v=p.vertices[index];
+    for(size_t m=0;m<weights.size();++m) {
+      float w=weights[m];if(w==0)continue;
+      for(int k=0;k<3;++k){v.position[k]+=p.morphs[m][index][k]*w;v.normal[k]+=p.normals[m][index][k]*w;}
     }
     if (!data->nodes[p.node].skin) {
       v.joints = {0, 0, 0, 0};
@@ -476,5 +477,6 @@ struct Actor {
     }
     return v;
   }
+  Vertex Morphed(const Primitive &p,size_t index) const {return Morphed(p,index,Morph_Weights(p));}
 };
 } // namespace Bananas3D

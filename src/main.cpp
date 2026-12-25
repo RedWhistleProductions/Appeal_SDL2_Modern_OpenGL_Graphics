@@ -2605,6 +2605,7 @@ void Run_Window_Function(const std::string &Name, bool Opening)
 
 
 void Draw_Actor_Editor(std::string name);
+void Draw_Character_Creator(const std::string&,const std::string&,const std::string&,Window_State&);
 #include "../../../../Modules/Appeal_Module_Graphics/src/Storyboard_UI.h"
 
 void Draw_GUI(Window_State &Window)
@@ -2753,6 +2754,7 @@ void Draw_GUI(Window_State &Window)
         {
             continue;
         }
+        else if(Command.Kind == "Character_Creator") { Draw_Character_Creator(Command.Name,Command.Value_Text,Command.Extra_Text,Window); }
         else if(Command.Kind == "Actor_Editor") { Ensure_GUI_Window(In_Window);Draw_Actor_Editor(Command.Name); }
         else if(Command.Kind == "Storyboard")
         {
@@ -3486,7 +3488,10 @@ void Draw_Actor(const Asset_State &asset){
         auto override=asset.Actor_Textures.find(primitive.material);auto texture=Textures.find(override==asset.Actor_Textures.end()?asset.Texture:override->second);
         bool textured=texture!=Textures.end()&&texture->second.Texture;Renderer().Texturing(textured);if(textured)glBindTexture(GL_TEXTURE_2D,texture->second.Texture);
         Renderer().Begin(Modern_OpenGL::Primitive::Triangles);
-        for(auto index:primitive.indices){auto v=actor.Morphed(primitive,index);Renderer().Weights(v.joints,v.weights);Renderer().Normal(v.normal[0],v.normal[1],v.normal[2]);Renderer().UV(v.uv[0],v.uv[1]);Renderer().Vertex(v.position[0],v.position[1],v.position[2]);}
+        auto weights=actor.Morph_Weights(primitive);
+        std::vector<Bananas3D::Vertex> morphed;
+        if(!weights.empty()){morphed.reserve(primitive.vertices.size());for(size_t i=0;i<primitive.vertices.size();++i)morphed.push_back(actor.Morphed(primitive,i,weights));}
+        for(auto index:primitive.indices){auto v=weights.empty()?actor.Morphed(primitive,index,weights):morphed[index];Renderer().Weights(v.joints,v.weights);Renderer().Normal(v.normal[0],v.normal[1],v.normal[2]);Renderer().UV(v.uv[0],v.uv[1]);Renderer().Vertex(v.position[0],v.position[1],v.position[2]);}
         Renderer().End();Renderer().Skin({});
     }
 }
@@ -5465,7 +5470,7 @@ extern "C" bool Load_Actor(std::string name, std::string file) {
         auto surface = rw ? IMG_Load_RW(rw, 1) : nullptr;
         if (surface) {
           id = Create_GL_Texture_From_Surface(surface);
-          SDL_FreeSurface(surface);
+          // Create_GL_Texture_From_Surface consumes the decoded surface.
         }
       }
     } else if (image->uri && std::string(image->uri).find("data:") != 0)
@@ -5850,3 +5855,5 @@ extern "C" void Load_Actor_Profile(std::string name, std::string file) {
     throw;
   }
 }
+
+#include "Character_Creator.h"
