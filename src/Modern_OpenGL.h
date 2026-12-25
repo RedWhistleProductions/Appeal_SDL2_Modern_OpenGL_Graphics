@@ -1,11 +1,20 @@
 #pragma once
 #include <SDL2/SDL.h>
+#ifdef __ANDROID__
+#include <GLES3/gl3.h>
+#else
 #include <SDL2/SDL_opengl.h>
+#endif
 #include <array>
 #include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
+#ifdef __ANDROID__
+#include <memory>
+struct cgltf_data;
+namespace Bananas3D {struct Primitive;}
+#endif
 
 // Core-profile renderer. Matrix/vertex state lives on the CPU, never in
 // OpenGL's removed fixed-function pipeline. GPU resources belong to one SDL GL
@@ -41,6 +50,9 @@ public:
   void Begin(Primitive Mode);
   void End();
   void Skin(const std::vector<Mat4> &palette) { Skin_Palette=palette; }
+#ifdef __ANDROID__
+  bool Draw_Cached_Actor(const Bananas3D::Primitive&, const std::shared_ptr<cgltf_data>&,bool skin);
+#endif
   void Weights(const std::array<float,4> &joints,const std::array<float,4> &weights) { std::copy(joints.begin(),joints.end(),Current.Joints);std::copy(weights.begin(),weights.end(),Current.Weights); }
   void Transform(const Mat4 &matrix) { Apply(matrix); }
   void Lighting(bool Enabled) { Lit = Enabled; }
@@ -89,6 +101,11 @@ private:
     float Position[3], TexCoord[2], Normal[3], Color[4], Joints[4], Weights[4];
   };
   std::map<std::string, Program> Programs;
+#ifdef __ANDROID__
+  struct Cached_Actor_Batch {GLuint vao=0,vbo=0,ebo=0;GLsizei count=0;size_t bytes=0;std::weak_ptr<cgltf_data> owner;};
+  std::map<const Bananas3D::Primitive*,Cached_Actor_Batch> Actor_Cache;
+  size_t Cached_Bytes=0;
+#endif
   GLuint VAO = 0, VBO = 0, EBO = 0;
   Mat4 Projection, Model_View;
   Matrix Selected_Matrix = Matrix::Model_View;

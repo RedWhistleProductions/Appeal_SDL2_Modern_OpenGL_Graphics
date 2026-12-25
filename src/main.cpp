@@ -18,13 +18,22 @@ static std::string Appeal_Default_Resources() { const char *p=std::getenv("APPEA
     #include <SDL2/SDL.h>
     #include <SDL2/SDL_image.h>
     #include <SDL2/SDL_ttf.h>
+    #ifdef __ANDROID__
+    #include <GLES3/gl3.h>
+    #include <android/log.h>
+    #else
     #include <SDL2/SDL_opengl.h>
+    #endif
 #endif
 
 #include "imgui.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
 #include "Modern_OpenGL.h"
+#ifdef __ANDROID__
+#include "Android_Texture_Policy.h"
+#include <cstring>
+#endif
 #include "Actor.h"
 #include <memory>
 #include <set>
@@ -444,9 +453,77 @@ std::string Extension_Of(std::string File)
     return Lower(File.substr(Dot));
 }
 
+#ifdef __ANDROID__
+static int Android_Texture_Override=0;
+extern "C" void Set_Texture_Max_Size(int pixels) {
+    if(pixels!=0&&(pixels<256||pixels>8192))throw std::runtime_error("Texture max size must be 0 (auto), or 256-8192");
+    Android_Texture_Override=pixels;
+}
+extern "C" int Texture_Max_Size(){
+    GLint hardware=0;
+    if(SDL_GL_GetCurrentContext())glGetIntegerv(GL_MAX_TEXTURE_SIZE,&hardware);
+    int requested=Android_Texture_Override;
+    if(!requested){
+        if(const char *env=std::getenv("APPEAL_ANDROID_TEXTURE_MAX")){
+            try{int value=std::stoi(env);if(value>=256&&value<=8192)requested=value;}catch(...){}
+        }
+    }
+    return AppealTexturePolicy::Cap(SDL_GetSystemRAM(),requested,hardware);
+}
+static void Read_Surface_RGBA(SDL_Surface *source,int x,int y,std::array<Uint8,4> &rgba){
+    auto bytes=source->format->BytesPerPixel;
+    const auto *pixel=static_cast<const Uint8*>(source->pixels)+size_t(y)*source->pitch+size_t(x)*bytes;
+    Uint32 value=0;
+    if(bytes==3){
+#if SDL_BYTEORDER == SDL_BIG_ENDIAN
+        value=(Uint32(pixel[0])<<16)|(Uint32(pixel[1])<<8)|pixel[2];
+#else
+        value=pixel[0]|(Uint32(pixel[1])<<8)|(Uint32(pixel[2])<<16);
+#endif
+    }else std::memcpy(&value,pixel,bytes);
+    SDL_GetRGBA(value,source->format,&rgba[0],&rgba[1],&rgba[2],&rgba[3]);
+}
+// Resize directly from the decoded image into the small final ABGR surface.
+// Avoid converting the entire 8K decoded surface into a second 256 MiB buffer.
+static SDL_Surface *Android_Scale_Surface(SDL_Surface *source,int width,int height){
+    SDL_Surface *out=SDL_CreateRGBSurfaceWithFormat(0,width,height,32,SDL_PIXELFORMAT_ABGR8888);
+    if(!out)return nullptr;
+    bool sourceLock=SDL_MUSTLOCK(source),outLock=SDL_MUSTLOCK(out);
+    if(sourceLock&&SDL_LockSurface(source)!=0){SDL_FreeSurface(out);return nullptr;}
+    if(outLock&&SDL_LockSurface(out)!=0){if(sourceLock)SDL_UnlockSurface(source);SDL_FreeSurface(out);return nullptr;}
+    for(int y=0;y<height;++y){
+        float sy=std::max(0.f,(y+.5f)*source->h/height-.5f);
+        int y0=std::min(source->h-1,int(sy)),y1=std::min(source->h-1,y0+1);
+        float fy=sy-y0;auto *dst=static_cast<Uint8*>(out->pixels)+size_t(y)*out->pitch;
+        for(int x=0;x<width;++x){
+            float sx=std::max(0.f,(x+.5f)*source->w/width-.5f);
+            int x0=std::min(source->w-1,int(sx)),x1=std::min(source->w-1,x0+1);
+            float fx=sx-x0;std::array<Uint8,4>a,b,c,d;
+            Read_Surface_RGBA(source,x0,y0,a);Read_Surface_RGBA(source,x1,y0,b);
+            Read_Surface_RGBA(source,x0,y1,c);Read_Surface_RGBA(source,x1,y1,d);
+            for(int k=0;k<4;++k)dst[x*4+k]=Uint8(std::clamp(int(std::lround((a[k]*(1-fx)+b[k]*fx)*(1-fy)+(c[k]*(1-fx)+d[k]*fx)*fy)),0,255));
+        }
+    }
+    if(outLock)SDL_UnlockSurface(out);if(sourceLock)SDL_UnlockSurface(source);
+    return out;
+}
+#endif
+
+
 GLuint Create_GL_Texture_From_Surface(SDL_Surface *Loaded, int *Width = nullptr, int *Height = nullptr)
 {
+    if(!Loaded)return 0;
+#ifdef __ANDROID__
+    const int srcW=Loaded->w,srcH=Loaded->h,cap=Texture_Max_Size();
+    auto fit=AppealTexturePolicy::Fit(srcW,srcH,cap);
+    SDL_Surface *Surface=(fit.first!=srcW||fit.second!=srcH)
+        ?Android_Scale_Surface(Loaded,fit.first,fit.second)
+        :SDL_ConvertSurfaceFormat(Loaded,SDL_PIXELFORMAT_ABGR8888,0);
+    if(Surface&& (Surface->w!=srcW||Surface->h!=srcH))
+        __android_log_print(ANDROID_LOG_INFO,"AppealGLES","ANDROID_TEXTURE_SCALE %dx%d -> %dx%d cap=%d ramMB=%d",srcW,srcH,Surface->w,Surface->h,cap,SDL_GetSystemRAM());
+#else
     SDL_Surface *Surface = SDL_ConvertSurfaceFormat(Loaded, SDL_PIXELFORMAT_ABGR8888, 0);
+#endif
     SDL_FreeSurface(Loaded);
     if(Surface == nullptr)
     {
@@ -1329,7 +1406,11 @@ bool Ensure_ImGui(Window_State &Window)
         return false;
     }
 
+    #ifdef __ANDROID__
+    if(!ImGui_ImplOpenGL3_Init("#version 300 es"))
+#else
     if(!ImGui_ImplOpenGL3_Init("#version 330 core"))
+#endif
     {
         if(DEBUG) std::cout << "Dear ImGui OpenGL backend could not initialize" << std::endl;
         ImGui_ImplSDL2_Shutdown();
@@ -3385,7 +3466,9 @@ void Draw_Mesh_Geometry(const Asset_State &Asset, const Mesh_State &Mesh)
     {
         Renderer().Lighting(true);
         glDisable(GL_BLEND);
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    #ifndef __ANDROID__
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+#endif
         int Bound_Material = -1;
         bool Batch_Open=false;
         for(const Mesh_Triangle &Triangle : Mesh.Triangles)
@@ -3478,7 +3561,10 @@ void Draw_Mesh_Geometry(const Asset_State &Asset, const Mesh_State &Mesh)
 
 
 void Draw_Actor(const Asset_State &asset){
-    auto &actor=*asset.Actor;Renderer().Shader_File("");Renderer().Lighting(true);glDisable(GL_BLEND);glPolygonMode(GL_FRONT_AND_BACK,GL_FILL);
+    auto &actor=*asset.Actor;Renderer().Shader_File("");Renderer().Lighting(true);glDisable(GL_BLEND);
+#ifndef __ANDROID__
+    glPolygonMode(GL_FRONT_AND_BACK,GL_FILL);
+#endif
     for(const auto &primitive:actor.primitives){
         auto matrices=actor.Palette(primitive);std::vector<Modern_OpenGL::Mat4> palette;for(auto &m:matrices)palette.push_back({m});Renderer().Skin(palette);
         std::array<float,4> color{0.7f,0.8f,0.7f,1};
@@ -3487,8 +3573,15 @@ void Draw_Actor(const Asset_State &asset){
         Renderer().Color(color[0],color[1],color[2],color[3]);
         auto override=asset.Actor_Textures.find(primitive.material);auto texture=Textures.find(override==asset.Actor_Textures.end()?asset.Texture:override->second);
         bool textured=texture!=Textures.end()&&texture->second.Texture;Renderer().Texturing(textured);if(textured)glBindTexture(GL_TEXTURE_2D,texture->second.Texture);
-        Renderer().Begin(Modern_OpenGL::Primitive::Triangles);
         auto weights=actor.Morph_Weights(primitive);
+#ifdef __ANDROID__
+        // Static GLB geometry and non-morphing skeletal geometry use actual
+        // indexed device buffers; transforms and animated skin palettes stay live.
+        if(weights.empty() && Renderer().Draw_Cached_Actor(primitive,actor.data,actor.data->nodes[primitive.node].skin!=nullptr)){
+            Renderer().Skin({});continue;
+        }
+#endif
+        Renderer().Begin(Modern_OpenGL::Primitive::Triangles);
         std::vector<Bananas3D::Vertex> morphed;
         if(!weights.empty()){morphed.reserve(primitive.vertices.size());for(size_t i=0;i<primitive.vertices.size();++i)morphed.push_back(actor.Morphed(primitive,i,weights));}
         for(auto index:primitive.indices){auto v=weights.empty()?actor.Morphed(primitive,index,weights):morphed[index];Renderer().Weights(v.joints,v.weights);Renderer().Normal(v.normal[0],v.normal[1],v.normal[2]);Renderer().UV(v.uv[0],v.uv[1]);Renderer().Vertex(v.position[0],v.position[1],v.position[2]);}
@@ -3605,8 +3698,15 @@ extern "C" void Add_Window(std::string Name, std::string Title, int Width, int H
     Delete_Window(Name);
 
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+#ifdef __ANDROID__
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS,"1");
+    SDL_SetHint(SDL_HINT_ORIENTATIONS,"LandscapeLeft LandscapeRight");
+#else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     if(!Windows.empty()) Make_Current_GL_Context();
@@ -3623,7 +3723,11 @@ extern "C" void Add_Window(std::string Name, std::string Title, int Width, int H
         SDL_WINDOWPOS_CENTERED,
         Width,
         Height,
+#ifdef __ANDROID__
+        SDL_WINDOW_SHOWN | SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI
+#else
         SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL
+#endif
     );
 
     if(State.Window == nullptr)
@@ -3644,9 +3748,16 @@ extern "C" void Add_Window(std::string Name, std::string Title, int Width, int H
     try {
         GLint Major=0,Minor=0,Profile=0;
         glGetIntegerv(GL_MAJOR_VERSION,&Major); glGetIntegerv(GL_MINOR_VERSION,&Minor);
+#ifdef __ANDROID__
+        if(Major<3)throw std::runtime_error("Modern Graphics requires OpenGL ES 3.0 or newer");
+        GLint uniformVectors=0;glGetIntegerv(GL_MAX_VERTEX_UNIFORM_VECTORS,&uniformVectors);
+        __android_log_print(ANDROID_LOG_INFO,"AppealGLES","MODERN_GLES_INIT vendor=%s renderer=%s version=%s vertexUniformVectors=%d",glGetString(GL_VENDOR),glGetString(GL_RENDERER),glGetString(GL_VERSION),uniformVectors);
+        if(uniformVectors<252)throw std::runtime_error("Device has insufficient GLES vertex uniforms for current skeletal shader");
+#else
         glGetIntegerv(GL_CONTEXT_PROFILE_MASK,&Profile);
         if(Major<3 || (Major==3 && Minor<3) || !(Profile&GL_CONTEXT_CORE_PROFILE_BIT))
             throw std::runtime_error("Modern Graphics requires an OpenGL 3.3 core context");
+#endif
         Renderers.emplace(State.GL_Context,std::make_unique<Modern_OpenGL>());
     } catch(...) {SDL_GL_DeleteContext(State.GL_Context);SDL_DestroyWindow(State.Window);throw;}
     SDL_GL_SetSwapInterval(1);
@@ -3700,6 +3811,9 @@ extern "C" void Add_Full_Screen_Window(std::string Name, int Monitor)
 
 extern "C" bool Toggle_Fullscreen(std::string Name)
 {
+#ifdef __ANDROID__
+    return Window_Open(Name); // SDL Android game surface remains fullscreen landscape.
+#endif
     Window_State *State = Find_Window(Name);
     if(!State || !State->Window) return false;
     Uint32 Flags = SDL_GetWindowFlags(State->Window);
@@ -5204,7 +5318,11 @@ extern "C" void Render()
             State.View_X=0; State.View_Y=0; State.View_W=1400; State.View_H=800;
         }
         glClearColor(State.Clear_Color.r / 255.0f, State.Clear_Color.g / 255.0f, State.Clear_Color.b / 255.0f, State.Clear_Color.a / 255.0f);
+#ifdef __ANDROID__
+        glClearDepthf(1.0f);
+#else
         glClearDepth(1.0);
+#endif
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
@@ -5425,7 +5543,11 @@ extern "C" bool Capture_Frame(int *width,int *height,int *stride,const unsigned 
   GLint target = 0;
   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &target);
   if (target == 0)
+#ifdef __ANDROID__
+    glReadBuffer(GL_BACK);
+#else
     glReadBuffer(GL_FRONT);
+#endif
   // Default framebuffer: last presented image. FBO: its selected color buffer.
   glReadPixels(viewport[0], viewport[1], w, h, GL_RGBA, GL_UNSIGNED_BYTE,
                pixels.data());
@@ -5456,12 +5578,20 @@ extern "C" bool Load_Actor(std::string name, std::string file) {
   asset.File = file;
   asset.Actor = std::move(actor);
   // Decode glTF base-color images with the existing SDL_image texture path.
+#ifdef __ANDROID__
+  std::map<const cgltf_image*,std::string> imageKeys;
+#endif
   for (size_t i = 0; i < asset.Actor->data->materials_count; ++i) {
     auto &material = asset.Actor->data->materials[i];
     auto texture = material.pbr_metallic_roughness.base_color_texture.texture;
     if (!texture || !texture->image)
       continue;
     auto image = texture->image;
+#ifdef __ANDROID__
+    auto cached=imageKeys.find(image);
+    if(cached!=imageKeys.end()){asset.Actor_Textures[int(i)]=cached->second;continue;}
+#endif
+    int textureW=0,textureH=0;
     GLuint id = 0;
     if (image->buffer_view) {
       auto bytes = cgltf_buffer_view_data(image->buffer_view);
@@ -5469,19 +5599,22 @@ extern "C" bool Load_Actor(std::string name, std::string file) {
         auto rw = SDL_RWFromConstMem(bytes, int(image->buffer_view->size));
         auto surface = rw ? IMG_Load_RW(rw, 1) : nullptr;
         if (surface) {
-          id = Create_GL_Texture_From_Surface(surface);
+          id = Create_GL_Texture_From_Surface(surface,&textureW,&textureH);
           // Create_GL_Texture_From_Surface consumes the decoded surface.
         }
       }
     } else if (image->uri && std::string(image->uri).find("data:") != 0)
       id = Load_GL_Texture_File(
-          (fs::path(Mesh_Path + file).parent_path() / image->uri).string());
+          (fs::path(Mesh_Path + file).parent_path() / image->uri).string(),&textureW,&textureH);
     if (id) {
       std::string key = "Actor." + name + "." + std::to_string(i);
       auto old = Textures.find(key);
       if (old != Textures.end())
         Destroy_Texture(old->second);
-      Textures[key] = {"", id, 0, 0};
+      Textures[key] = {"", id, textureW, textureH};
+#ifdef __ANDROID__
+      imageKeys[image]=key;
+#endif
       asset.Actor_Textures[int(i)] = key;
       asset.Actor_Owned_Textures.push_back(key);
     } else asset.Actor_Status += "Could not load base-color image for material " + std::to_string(i) + " in " + file + "\n";

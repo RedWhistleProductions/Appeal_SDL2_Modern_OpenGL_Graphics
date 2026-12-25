@@ -1,4 +1,7 @@
 #include "Modern_OpenGL.h"
+#ifdef __ANDROID__
+#include "Actor.h"
+#endif
 #include <cmath>
 #include <cstddef>
 #include <filesystem>
@@ -118,6 +121,12 @@ Modern_OpenGL::Modern_OpenGL() : Projection(Unit()), Model_View(Unit()) {
   GL.BindVertexArray(0);
 }
 Modern_OpenGL::~Modern_OpenGL() {
+#ifdef __ANDROID__
+  for(auto &entry:Actor_Cache){
+    auto &b=entry.second;GL.DeleteBuffers(1,&b.vbo);GL.DeleteBuffers(1,&b.ebo);GL.DeleteVertexArrays(1,&b.vao);
+  }
+  Actor_Cache.clear();Cached_Bytes=0;
+#endif
   for (auto &p : Programs)
     if (p.second.ID)
       GL.DeleteProgram(p.second.ID);
@@ -131,7 +140,17 @@ Modern_OpenGL::~Modern_OpenGL() {
 GLuint Modern_OpenGL::Compile(GLenum type, const std::string &source,
                               const std::string &name) {
   GLuint id = GL.CreateShader(type);
+#ifdef __ANDROID__
+  std::string adapted=source;
+  if(adapted.rfind("#version 330",0)==0){
+    auto newline=adapted.find('\n');
+    adapted="#version 300 es\nprecision highp float;\nprecision highp int;\n"+
+      (newline==std::string::npos?std::string():adapted.substr(newline+1));
+  }
+  const char *text=adapted.c_str();
+#else
   const char *text = source.c_str();
+#endif
   GL.ShaderSource(id, 1, &text, nullptr);
   GL.CompileShader(id);
   GLint success = 0;
@@ -215,6 +234,11 @@ Modern_OpenGL::Program &Modern_OpenGL::Get_Program(const std::string &file) {
       GLint actualMajor = 0, actualMinor = 0;
       glGetIntegerv(GL_MAJOR_VERSION, &actualMajor);
       glGetIntegerv(GL_MINOR_VERSION, &actualMinor);
+#ifdef __ANDROID__
+      // A 3.3 core shader config can be compiled as GLSL ES 300; actual
+      // shader compilation still rejects unsupported desktop shader syntax.
+      if(major==3 && minor==3 && actualMajor>=3){major=3;minor=0;}
+#endif
       if (major > actualMajor || (major == actualMajor && minor > actualMinor))
         throw std::runtime_error("Shader requires a newer OpenGL context: " +
                                  file);
@@ -419,3 +443,75 @@ void Modern_OpenGL::End() {
   GL.BindVertexArray(0);
   GL.UseProgram(0);
 }
+#ifdef __ANDROID__
+bool Modern_OpenGL::Draw_Cached_Actor(const Bananas3D::Primitive &primitive,
+     const std::shared_ptr<cgltf_data> &owner,bool skin){
+  if(primitive.vertices.empty()||primitive.indices.empty())return true;
+  auto found=Actor_Cache.find(&primitive);
+  if(found!=Actor_Cache.end()&&found->second.owner.expired()){
+    auto &b=found->second;GL.DeleteBuffers(1,&b.vbo);GL.DeleteBuffers(1,&b.ebo);
+    GL.DeleteVertexArrays(1,&b.vao);Cached_Bytes-=b.bytes;Actor_Cache.erase(found);
+    found=Actor_Cache.end();
+  }
+  if(found==Actor_Cache.end()){
+    for(auto it=Actor_Cache.begin();it!=Actor_Cache.end();){
+      if(it->second.owner.expired()){
+        auto &b=it->second;GL.DeleteBuffers(1,&b.vbo);GL.DeleteBuffers(1,&b.ebo);
+        GL.DeleteVertexArrays(1,&b.vao);Cached_Bytes-=b.bytes;it=Actor_Cache.erase(it);
+      }else ++it;
+    }
+    const size_t requested=primitive.vertices.size()*sizeof(Vertex_Data)+primitive.indices.size()*sizeof(unsigned);
+    // Device graphics memory is not the same as compressed asset size.
+    // Keep a bounded GPU cache; exceptionally large geometry can stream.
+    if(requested>256ULL*1024*1024||Cached_Bytes+requested>256ULL*1024*1024)return false;
+    std::vector<Vertex_Data> packed;packed.reserve(primitive.vertices.size());
+    for(const auto &v:primitive.vertices){
+      Vertex_Data item{};
+      std::copy(v.position.begin(),v.position.end(),item.Position);
+      std::copy(v.uv.begin(),v.uv.end(),item.TexCoord);
+      std::copy(v.normal.begin(),v.normal.end(),item.Normal);
+      if(skin){
+        std::copy(v.joints.begin(),v.joints.end(),item.Joints);
+        std::copy(v.weights.begin(),v.weights.end(),item.Weights);
+      }else item.Weights[0]=1;
+      packed.push_back(item);
+    }
+    Cached_Actor_Batch b{};b.owner=owner;b.bytes=requested;b.count=GLsizei(primitive.indices.size());
+    GL.GenVertexArrays(1,&b.vao);GL.GenBuffers(1,&b.vbo);GL.GenBuffers(1,&b.ebo);
+    GL.BindVertexArray(b.vao);
+    GL.BindBuffer(GL_ARRAY_BUFFER,b.vbo);
+    GL.BufferData(GL_ARRAY_BUFFER,packed.size()*sizeof(Vertex_Data),packed.data(),GL_STATIC_DRAW);
+    GL.BindBuffer(GL_ELEMENT_ARRAY_BUFFER,b.ebo);
+    GL.BufferData(GL_ELEMENT_ARRAY_BUFFER,primitive.indices.size()*sizeof(unsigned),primitive.indices.data(),GL_STATIC_DRAW);
+    const int sizes[]={3,2,3,4,4,4};
+    const size_t offsets[]={offsetof(Vertex_Data,Position),offsetof(Vertex_Data,TexCoord),offsetof(Vertex_Data,Normal),offsetof(Vertex_Data,Color),offsetof(Vertex_Data,Joints),offsetof(Vertex_Data,Weights)};
+    for(unsigned i=0;i<6;++i)if(i!=3){
+      GL.EnableVertexAttribArray(i);
+      GL.VertexAttribPointer(i,sizes[i],GL_FLOAT,GL_FALSE,sizeof(Vertex_Data),reinterpret_cast<void*>(offsets[i]));
+    }
+    GL.BindVertexArray(0);
+    if(glGetError()!=GL_NO_ERROR){
+      GL.DeleteBuffers(1,&b.vbo);GL.DeleteBuffers(1,&b.ebo);GL.DeleteVertexArrays(1,&b.vao);
+      throw std::runtime_error("Failed to create Android indexed actor cache");
+    }
+    Cached_Bytes+=requested;
+    found=Actor_Cache.emplace(&primitive,std::move(b)).first;
+  }
+  auto &program=Get_Program(Selected_Shader);
+  GL.UseProgram(program.ID);GL.ActiveTexture(GL_TEXTURE0);
+  Mat4 mvp=Multiply(Projection,Model_View);
+  GL.UniformMatrix4fv(Uniform(program,"u_MVP"),1,GL_FALSE,mvp.Data.data());
+  GL.UniformMatrix4fv(Uniform(program,"u_ModelView"),1,GL_FALSE,Model_View.Data.data());
+  GL.Uniform1i(Uniform(program,"u_Texture"),0);
+  GL.Uniform1i(Uniform(program,"u_Textured"),Textured);
+  GL.Uniform1i(Uniform(program,"u_Lit"),Lit);
+  if(Skin_Palette.size()>60)throw std::runtime_error("Skin palette exceeds renderer limit");
+  GL.Uniform1i(Uniform(program,"u_Skinned"),!Skin_Palette.empty());
+  if(!Skin_Palette.empty())GL.UniformMatrix4fv(Uniform(program,"u_Bones[0]"),GLsizei(Skin_Palette.size()),GL_FALSE,Skin_Palette[0].Data.data());
+  GL.BindVertexArray(found->second.vao);
+  glVertexAttrib4f(3,Current.Color[0],Current.Color[1],Current.Color[2],Current.Color[3]);
+  glDrawElements(GL_TRIANGLES,found->second.count,GL_UNSIGNED_INT,nullptr);
+  GL.BindVertexArray(0);GL.UseProgram(0);
+  return true;
+}
+#endif
