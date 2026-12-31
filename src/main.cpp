@@ -150,7 +150,7 @@ struct Asset_State : public Bananas::Part
     std::map<int,std::string> Actor_Textures;
     std::vector<std::string> Actor_Owned_Textures;
     std::map<int,std::array<float,4>> Actor_Colors;
-    struct Attachment { std::string Asset,Node; };
+    struct Attachment { std::string Asset,Node; Bananas3D::Matrix Local=Bananas3D::Identity(); };
     std::vector<Attachment> Attachments;
     int Draw_Order = 0;
     bool Pixel_Rect = false;
@@ -3755,9 +3755,14 @@ void Draw_Actor(const Asset_State &asset,const Window_State &window,bool top_lev
         const size_t index=primitive_index++;
         if(top_level&&Android_Primitive_Culled(window,asset,index))continue;
 #endif
+        if(primitive.wardrobe_group&&primitive.wardrobe_group!=actor.wardrobe_selected)continue;
         auto matrices=actor.Palette(primitive);std::vector<Modern_OpenGL::Mat4> palette;for(auto &m:matrices)palette.push_back({m});Renderer().Skin(palette);
         std::array<float,4> color{0.7f,0.8f,0.7f,1};
         if(primitive.material>=0){auto &m=actor.data->materials[primitive.material];std::copy_n(m.pbr_metallic_roughness.base_color_factor,4,color.data());}
+        // Wardrobe textile baseColorFactor was authored in linear space.
+        // This older actor shader consumes display-space tint; convert only
+        // the new physical garment materials, never source body/skin or other actors.
+        if(!actor.wardrobe_groups.empty()&&primitive.material>0)for(int i=0;i<3;++i)color[i]=std::pow(std::clamp(color[i],0.f,1.f),.55f);
         auto c=asset.Actor_Colors.find(primitive.material);if(c!=asset.Actor_Colors.end())color=c->second;
         Renderer().Color(color[0],color[1],color[2],color[3]);
         auto override=asset.Actor_Textures.find(primitive.material);auto texture=Textures.find(override==asset.Actor_Textures.end()?asset.Texture:override->second);
@@ -3797,7 +3802,7 @@ void Draw_Mesh_Asset(Window_State &Window, const Asset_State &Asset,bool top_lev
     }
 
     if(Asset.Actor)for(const auto &attachment:Asset.Attachments){auto it=Assets.find(attachment.Asset);if(it==Assets.end())continue;
-        Renderer().Push();Renderer().Transform({Asset.Actor->world[Asset.Actor->Node(attachment.Node)]});Draw_Mesh_Asset(Window,it->second);Renderer().Pop();}
+        Renderer().Push();Renderer().Transform({Asset.Actor->world[Asset.Actor->Node(attachment.Node)]});Renderer().Transform({attachment.Local});Draw_Mesh_Asset(Window,it->second);Renderer().Pop();}
     for(const Asset_State &Part : Asset.Parts)
     {
         Draw_Mesh_Asset(Window, Part);
@@ -5779,19 +5784,15 @@ extern "C" bool Load_Actor(std::string name, std::string file) {
   Android_Prepare_Actor_Bounds(asset);
 #endif
   // Decode glTF base-color images with the existing SDL_image texture path.
-#ifdef __ANDROID__
   std::map<const cgltf_image*,std::string> imageKeys;
-#endif
   for (size_t i = 0; i < asset.Actor->data->materials_count; ++i) {
     auto &material = asset.Actor->data->materials[i];
     auto texture = material.pbr_metallic_roughness.base_color_texture.texture;
     if (!texture || !texture->image)
       continue;
     auto image = texture->image;
-#ifdef __ANDROID__
     auto cached=imageKeys.find(image);
     if(cached!=imageKeys.end()){asset.Actor_Textures[int(i)]=cached->second;continue;}
-#endif
     int textureW=0,textureH=0;
     GLuint id = 0;
     if (image->buffer_view) {
@@ -5813,9 +5814,7 @@ extern "C" bool Load_Actor(std::string name, std::string file) {
       if (old != Textures.end())
         Destroy_Texture(old->second);
       Textures[key] = {"", id, textureW, textureH};
-#ifdef __ANDROID__
       imageKeys[image]=key;
-#endif
       asset.Actor_Textures[int(i)] = key;
       asset.Actor_Owned_Textures.push_back(key);
     } else asset.Actor_Status += "Could not load base-color image for material " + std::to_string(i) + " in " + file + "\n";
@@ -5869,6 +5868,11 @@ extern "C" std::string Actor_Info(std::string name, std::string field) {
     out << a.time;
   else if (field == "Clip")
     out << (a.clip < 0 ? "" : a.ClipName(a.clip));
+  else if (field == "Wardrobe")out<<a.wardrobe_selected;
+  else if (field == "Wardrobe_Ready")out<<(a.wardrobe_ready?1:0);
+  else if (field == "Wardrobe_Groups"){for(int g:a.wardrobe_groups)out<<g<<" ";}
+  else if (field == "Wardrobe_Meshes"){int n=0;for(auto&p:a.primitives)if(p.wardrobe_group&&p.wardrobe_group==a.wardrobe_selected)++n;out<<n;}
+  else if (field == "Wardrobe_Occluded_Triangles")out<<(a.wardrobe_ready?(a.wardrobe_original_indices.size()-a.primitives[a.wardrobe_underlayer].indices.size())/3:0);
   else if (field == "Diagnostics")
     out << Assets.at(name).Actor_Status;
   else if (field == "Model")
@@ -5954,6 +5958,7 @@ extern "C" bool Actor_Materials(std::string name, std::string description) {
     return false;
   }
 }
+extern "C" bool Actor_Set_Wardrobe(std::string name,int group){return Need_Actor(name).Set_Wardrobe(group);}
 extern "C" void Attach_Actor(std::string name, std::string child,
                              std::string node) {
   auto &a = Need_Actor(name);
@@ -5966,6 +5971,23 @@ extern "C" void Attach_Actor(std::string name, std::string child,
       if (attachment.Asset == name || attachment.Asset == child)
         throw std::runtime_error("Asset already attached");
   Assets[name].Attachments.push_back({child, node});
+}
+static Bananas3D::Matrix Attachment_Rigid_Inverse(const Bananas3D::Matrix&m){
+  using namespace Bananas3D;Matrix inv=Identity();
+  for(int c=0;c<3;++c)for(int y=0;y<3;++y){float d=0;for(int z=0;z<3;++z)d+=m[c*4+z]*m[y*4+z];if(std::abs(d-(c==y?1.f:0.f))>.015f)throw std::runtime_error("Socket anchor must be rigid");inv[c*4+y]=m[y*4+c];}
+  for(int y=0;y<3;++y)for(int c=0;c<3;++c)inv[12+y]-=inv[c*4+y]*m[12+c];
+  return inv;
+}
+extern "C" bool Attach_Actor_At_Socket(std::string parent,std::string child,std::string bone,std::string anchor,float x,float y,float z,float qx,float qy,float qz,float qw){
+  try{
+    for(float v:{x,y,z,qx,qy,qz,qw})if(!std::isfinite(v))return false;
+    auto&c=Need_Actor(child);auto inv=Attachment_Rigid_Inverse(c.world[c.Node(anchor)]);
+    float q[4]={qx,qy,qz,qw};Bananas3D::Normalize(q);
+    cgltf_node n{};n.has_rotation=1;n.has_translation=1;n.has_scale=1;n.scale[0]=n.scale[1]=n.scale[2]=1;
+    std::copy_n(q,4,n.rotation);n.translation[0]=x;n.translation[1]=y;n.translation[2]=z;Bananas3D::Matrix local;cgltf_node_transform_local(&n,local.data());
+    auto placement=Bananas3D::Multiply(local,inv);
+    Attach_Actor(parent,child,bone);Assets.at(parent).Attachments.back().Local=placement;return true;
+  }catch(...){return false;}
 }
 extern "C" void Detach_Actor(std::string name, std::string child) {
   Need_Actor(name);

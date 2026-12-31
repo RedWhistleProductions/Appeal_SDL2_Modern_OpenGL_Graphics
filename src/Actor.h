@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <filesystem>
+#include <set>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -54,6 +58,7 @@ struct Vertex {
 struct Primitive {
   size_t node = 0;
   int material = -1;
+  int wardrobe_group = 0; // 0 always visible, positive group is mutually exclusive.
   std::vector<Vertex> vertices;
   std::vector<unsigned> indices;
   std::vector<std::vector<std::array<float, 3>>> morphs, normals;
@@ -74,6 +79,45 @@ struct Actor {
   double time = 0, speed = 1, fade = 0, elapsed = 0;
   bool playing = false, loop = true;
   std::string file;
+  std::set<int> wardrobe_groups;
+  std::map<int,std::vector<std::pair<size_t,size_t>>> wardrobe_recipe;
+  int wardrobe_selected=0;bool wardrobe_ready=false;
+  size_t wardrobe_underlayer=0;
+  std::vector<unsigned> wardrobe_original_indices;
+  std::vector<uint16_t> wardrobe_occlusion;
+  // Independently selectable physical outfit nodes and underlayer occlusion.
+  static int Wardrobe_Group(const char* name){
+    std::string n=name?name:"";
+    if(n.size()<13||n.compare(0,9,"Wardrobe_")!=0||n[9]<'0'||n[9]>'9'||n[10]<'0'||n[10]>'9'||n[11]!='_')return 0;
+    int id=(n[9]-'0')*10+n[10]-'0';return id>0&&id<=15?id:0;
+  }
+  void Load_Wardrobe_Masks(){
+    if(wardrobe_groups.empty())return;
+    size_t idx=primitives.size();
+    for(size_t i=0;i<primitives.size();++i){auto*n=data->nodes[primitives[i].node].name;if(n&&std::string(n)=="Modest_Neutral_Underlayer"){if(idx!=primitives.size())return;idx=i;}}
+    if(idx==primitives.size())return;
+    auto path=std::filesystem::u8path(file);path.replace_extension(".wardrobe");std::ifstream in(path,std::ios::binary);
+    char magic[4];uint8_t header[8];if(!in.read(magic,4)||!in.read(reinterpret_cast<char*>(header),8)||std::string(magic,4)!="KUWO")return;
+    auto u32=[](const uint8_t*a){return uint32_t(a[0])|(uint32_t(a[1])<<8)|(uint32_t(a[2])<<16)|(uint32_t(a[3])<<24);};
+    const uint32_t count=u32(header+4);if(u32(header)!=1||count!=primitives[idx].indices.size()/3)return;
+    std::vector<uint16_t> mask(count);uint8_t q[2];uint16_t allowed=0;for(int id:wardrobe_groups)allowed|=uint16_t(1u<<id);
+    for(auto& x:mask){if(!in.read(reinterpret_cast<char*>(q),2))return;x=uint16_t(q[0])|(uint16_t(q[1])<<8);if(x&~allowed)return;}
+    if(in.peek()!=EOF)return;
+    wardrobe_underlayer=idx;wardrobe_original_indices=primitives[idx].indices;wardrobe_occlusion=std::move(mask);wardrobe_ready=true;
+  }
+  bool Set_Wardrobe(int group){
+    if(group<0||group>15||!wardrobe_ready||(group&&wardrobe_groups.count(group)==0))return false;
+    if(group==wardrobe_selected)return true;
+    std::vector<Primitive> next;
+    try{if(group){for(auto item:wardrobe_recipe.at(group))next.push_back(Read_Primitive(item.first,item.second,true));}}
+    catch(...){return false;}
+    // All active garment primitives are appended after the stable body/underlayer.
+    primitives.erase(std::remove_if(primitives.begin(),primitives.end(),[](const Primitive&p){return p.wardrobe_group!=0;}),primitives.end());
+    auto&dst=primitives[wardrobe_underlayer].indices;dst.clear();dst.reserve(wardrobe_original_indices.size());
+    for(size_t i=0;i<wardrobe_occlusion.size();++i)if(!(wardrobe_occlusion[i]&(uint16_t(1u<<group))))dst.insert(dst.end(),wardrobe_original_indices.begin()+i*3,wardrobe_original_indices.begin()+i*3+3);
+    for(auto&piece:next)primitives.push_back(std::move(piece));
+    wardrobe_selected=group;return true;
+  }
   std::map<const cgltf_accessor *, std::vector<float>> accessors;
   const std::vector<float> &values(const cgltf_accessor *a) {
     auto it = accessors.find(a);
@@ -90,61 +134,14 @@ struct Actor {
   static std::string Name(const char *name, size_t i) {
     return name && *name ? name : std::to_string(i);
   }
-  explicit Actor(const std::string &path) : file(path) {
-    cgltf_options options{};
-    cgltf_data *raw = nullptr;
-    if (cgltf_parse_file(&options, path.c_str(), &raw) != cgltf_result_success)
-      throw std::runtime_error("Cannot parse glTF/GLB: " + path);
-    data.reset(raw, cgltf_free);
-    if (cgltf_load_buffers(&options, raw, path.c_str()) !=
-            cgltf_result_success ||
-        cgltf_validate(raw) != cgltf_result_success)
-      throw std::runtime_error("Invalid/missing glTF buffers");
-    if (raw->extensions_required_count)
-      throw std::runtime_error(
-          "Required glTF extensions are not supported by actor importer");
-    for (size_t i = 0; i < raw->accessors_count; ++i)
-      values(raw->accessors + i);
-    std::vector<bool> active(raw->nodes_count, true);
-    auto scene =
-        raw->scene ? raw->scene : (raw->scenes_count ? raw->scenes : nullptr);
-    if (scene) {
-      std::fill(active.begin(), active.end(), false);
-      auto mark = [&](auto &&self, cgltf_node *n) -> void {
-        size_t i = size_t(n - raw->nodes);
-        if (active[i])
-          return;
-        active[i] = true;
-        for (size_t j = 0; j < n->children_count; ++j)
-          self(self, n->children[j]);
-      };
-      for (size_t i = 0; i < scene->nodes_count; ++i)
-        mark(mark, scene->nodes[i]);
-    }
-    bind.resize(raw->nodes_count);
-    world.resize(raw->nodes_count);
-    for (size_t i = 0; i < raw->nodes_count; ++i) {
-      auto &n = raw->nodes[i];
-      auto &p = bind[i];
-      std::copy(n.translation, n.translation + 3, p.t.begin());
-      std::copy(n.scale, n.scale + 3, p.s.begin());
-      std::copy(n.rotation, n.rotation + 4, p.r.begin());
-      if (n.weights_count)
-        p.weights.assign(n.weights, n.weights + n.weights_count);
-      else if (n.mesh && n.mesh->weights_count)
-        p.weights.assign(n.mesh->weights,
-                         n.mesh->weights + n.mesh->weights_count);
-      if (n.skin && n.skin->joints_count > 60)
-        throw std::runtime_error("Actor skin exceeds 60 joints");
-      if (!n.mesh || !active[i])
-        continue;
-
-      for (size_t j = 0; j < n.mesh->primitives_count; ++j) {
+  Primitive Read_Primitive(size_t i,size_t j,bool release=false) {
+        auto* raw=data.get();auto& n=raw->nodes[i];
         auto &in = n.mesh->primitives[j];
         if (in.type != cgltf_primitive_type_triangles)
           throw std::runtime_error("Actor requires triangle primitives");
         Primitive out;
         out.node = i;
+        out.wardrobe_group=Wardrobe_Group(n.name);
         out.material = in.material ? int(in.material - raw->materials) : -1;
         const cgltf_accessor *pos = nullptr, *normal = nullptr, *uv = nullptr,
                              *joints = nullptr, *weights = nullptr;
@@ -233,7 +230,67 @@ struct Actor {
           out.morphs.push_back(std::move(delta));
           out.normals.push_back(std::move(ndelta));
         }
-        primitives.push_back(std::move(out));
+        if(release){
+          for(size_t k=0;k<in.attributes_count;++k)accessors.erase(in.attributes[k].data);
+          for(size_t m=0;m<in.targets_count;++m)for(size_t k=0;k<in.targets[m].attributes_count;++k)accessors.erase(in.targets[m].attributes[k].data);
+        }
+        return out;
+  }
+  explicit Actor(const std::string &path) : file(path) {
+    cgltf_options options{};
+    cgltf_data *raw = nullptr;
+    if (cgltf_parse_file(&options, path.c_str(), &raw) != cgltf_result_success)
+      throw std::runtime_error("Cannot parse glTF/GLB: " + path);
+    data.reset(raw, cgltf_free);
+    if (cgltf_load_buffers(&options, raw, path.c_str()) !=
+            cgltf_result_success ||
+        cgltf_validate(raw) != cgltf_result_success)
+      throw std::runtime_error("Invalid/missing glTF buffers");
+    if (raw->extensions_required_count)
+      throw std::runtime_error(
+          "Required glTF extensions are not supported by actor importer");
+    bool modular=false;for(size_t i=0;i<raw->nodes_count;++i)if(Wardrobe_Group(raw->nodes[i].name)){modular=true;break;}
+    // Modular actors load only visible wardrobe geometry, not all 13 outfits'
+    // vertex/morph arrays. Original nonmodular importer validation unchanged.
+    if(!modular)for (size_t i = 0; i < raw->accessors_count; ++i)values(raw->accessors + i);
+    std::vector<bool> active(raw->nodes_count, true);
+    auto scene =
+        raw->scene ? raw->scene : (raw->scenes_count ? raw->scenes : nullptr);
+    if (scene) {
+      std::fill(active.begin(), active.end(), false);
+      auto mark = [&](auto &&self, cgltf_node *n) -> void {
+        size_t i = size_t(n - raw->nodes);
+        if (active[i])
+          return;
+        active[i] = true;
+        for (size_t j = 0; j < n->children_count; ++j)
+          self(self, n->children[j]);
+      };
+      for (size_t i = 0; i < scene->nodes_count; ++i)
+        mark(mark, scene->nodes[i]);
+    }
+    bind.resize(raw->nodes_count);
+    world.resize(raw->nodes_count);
+    for (size_t i = 0; i < raw->nodes_count; ++i) {
+      auto &n = raw->nodes[i];
+      auto &p = bind[i];
+      std::copy(n.translation, n.translation + 3, p.t.begin());
+      std::copy(n.scale, n.scale + 3, p.s.begin());
+      std::copy(n.rotation, n.rotation + 4, p.r.begin());
+      if (n.weights_count)
+        p.weights.assign(n.weights, n.weights + n.weights_count);
+      else if (n.mesh && n.mesh->weights_count)
+        p.weights.assign(n.mesh->weights,
+                         n.mesh->weights + n.mesh->weights_count);
+      if (n.skin && n.skin->joints_count > 60)
+        throw std::runtime_error("Actor skin exceeds 60 joints");
+      if (!n.mesh || !active[i])
+        continue;
+
+      for(size_t j=0;j<n.mesh->primitives_count;++j){
+        int group=Wardrobe_Group(n.name);
+        if(group){wardrobe_groups.insert(group);wardrobe_recipe[group].push_back({i,j});}
+        else primitives.push_back(Read_Primitive(i,j));
       }
     }
     if (primitives.empty())
@@ -279,6 +336,7 @@ struct Actor {
       }
     pose = bind;
     Evaluate();
+    Load_Wardrobe_Masks();
   }
   std::string ClipName(size_t i) const {
     return Name(data->animations[i].name, i);

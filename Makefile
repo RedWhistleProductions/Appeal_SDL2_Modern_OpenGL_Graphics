@@ -60,7 +60,7 @@ $(OBJ_DIR)/plugin/%.o: $(SRC_DIR)/%.cpp $(wildcard src/*.h ../../../Modules/Appe
 	@mkdir -p $(dir $@)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
-$(OBJ_DIR)/plugin/main.o: ../../../Modules/Appeal_Module_Graphics/src/Animations.h ../../../Modules/Appeal_Module_Graphics/src/Named_List.h ../../../Modules/Appeal_Module_Graphics/src/Base_List.h
+$(OBJ_DIR)/plugin/main.o: ../../../Source/Bananas_Units.h ../../../Modules/Appeal_Module_Graphics/src/Animations.h ../../../Modules/Appeal_Module_Graphics/src/Named_List.h ../../../Modules/Appeal_Module_Graphics/src/Base_List.h
 
 $(OBJ_DIR)/imgui/%.o: $(IMGUI_DIR)/%.cpp $(wildcard src/*.h)
 	@mkdir -p $(dir $@)
